@@ -10,12 +10,12 @@ import (
 )
 
 var (
-	urlRe           = regexp.MustCompile(`https?://[^\s<>"'\)\]]+`)
-	hiddenStyleRe   = regexp.MustCompile(`(?i)(display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(\.0+)?\b|font-size\s*:\s*0(px|pt|em|rem|%)?\b)`)
-	highEntropyRe   = regexp.MustCompile(`^[A-Za-z0-9._~-]{20,}$`)
-	multiBlankRe    = regexp.MustCompile(`\n{3,}`)
-	multiSpaceRe    = regexp.MustCompile(`[ \t]{2,}`)
-	apiKeyPatterns  = []*regexp.Regexp{
+	urlRe          = regexp.MustCompile(`https?://[^\s<>"'\)\]]+`)
+	hiddenStyleRe  = regexp.MustCompile(`(?i)(display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(\.0+)?\b|font-size\s*:\s*0(px|pt|em|rem|%)?\b)`)
+	highEntropyRe  = regexp.MustCompile(`^[A-Za-z0-9._~-]{20,}$`)
+	multiBlankRe   = regexp.MustCompile(`\n{3,}`)
+	multiSpaceRe   = regexp.MustCompile(`[ \t]{2,}`)
+	apiKeyPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{20,}\b`),
 		regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{20,}\b`),
 		regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`),
@@ -59,7 +59,8 @@ func StripInvisibleUnicode(s string) string {
 func HTMLToPlainText(rawHTML string) (plain string, hrefs []string) {
 	doc, err := html.Parse(strings.NewReader(rawHTML))
 	if err != nil {
-		return StripInvisibleUnicode(rawHTML), nil
+		// Fail closed: never return raw unparsed HTML markup.
+		return "", nil
 	}
 	var b strings.Builder
 	var walk func(*html.Node, bool)

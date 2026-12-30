@@ -33,11 +33,26 @@ type JailedTransport struct {
 }
 
 func (jt *JailedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	closeBody := func() {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+	}
 	if req.URL.Scheme != "https" {
+		closeBody()
 		return nil, fmt.Errorf("jailed transport: non-HTTPS scheme %q refused", req.URL.Scheme)
 	}
 	if req.Method == http.MethodDelete {
+		closeBody()
 		return nil, errors.New("jailed transport: HTTP DELETE is unconditionally refused")
+	}
+	if req.URL.RawQuery != "" {
+		closeBody()
+		return nil, errors.New("jailed transport: unexpected query string refused")
+	}
+	if req.Host != "" && !strings.EqualFold(req.Host, req.URL.Host) {
+		closeBody()
+		return nil, errors.New("jailed transport: Host header override refused")
 	}
 	allowed := false
 	for _, r := range jt.Rules {
@@ -47,6 +62,7 @@ func (jt *JailedTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		}
 	}
 	if !allowed {
+		closeBody()
 		return nil, fmt.Errorf("jailed transport: %s https://%s%s refused by allowlist", req.Method, req.URL.Host, req.URL.Path)
 	}
 
@@ -87,7 +103,7 @@ func DefaultGmailRules() []AllowedHostRule {
 		{
 			Host:        "gmailmcp.googleapis.com",
 			Methods:     map[string]bool{http.MethodGet: true, http.MethodPost: true},
-			PathPattern: regexp.MustCompile(`^/mcp/v1self(/.*)?$`),
+			PathPattern: regexp.MustCompile(`^/mcp/v1self$`),
 		},
 		{
 			Host:        "gmail.googleapis.com",
@@ -103,7 +119,7 @@ func DefaultCalendarRules() []AllowedHostRule {
 		{
 			Host:        "calendarmcp.googleapis.com",
 			Methods:     map[string]bool{http.MethodGet: true, http.MethodPost: true},
-			PathPattern: regexp.MustCompile(`^/mcp/v1self(/.*)?$`),
+			PathPattern: regexp.MustCompile(`^/mcp/v1self$`),
 		},
 	}
 }
@@ -149,13 +165,19 @@ func (u *MCPAccountUpstream) CallTool(ctx context.Context, tool string, args map
 		Arguments: args,
 	})
 	if err != nil {
-		// Reset session on transport failure so next call reconnects cleanly.
-		u.mu.Lock()
-		if u.session == sess {
-			_ = u.session.Close()
-			u.session = nil
+		// M8: Do not tear down shared session on caller cancellation; close outside lock on transport failure.
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			var toClose *mcp.ClientSession
+			u.mu.Lock()
+			if u.session == sess {
+				toClose = u.session
+				u.session = nil
+			}
+			u.mu.Unlock()
+			if toClose != nil {
+				_ = toClose.Close()
+			}
 		}
-		u.mu.Unlock()
 		return nil, err
 	}
 	if res.IsError {

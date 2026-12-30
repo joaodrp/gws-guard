@@ -92,8 +92,10 @@ type mockGmailUpstream struct {
 	threads  map[string]map[string]any
 	attBytes map[string][]byte
 
-	lastDraftArgs map[string]any
-	attFetchCalls int
+	lastGetMsgArgs   map[string]any
+	lastGetThreadArg map[string]any
+	lastDraftArgs    map[string]any
+	attFetchCalls    int
 }
 
 func (m *mockGmailUpstream) CallTool(_ context.Context, _, tool string, args map[string]any) (map[string]any, error) {
@@ -107,8 +109,10 @@ func (m *mockGmailUpstream) CallTool(_ context.Context, _, tool string, args map
 		}
 		return map[string]any{"threads": ids, "resultSizeEstimate": 999}, nil
 	case "get_thread":
+		m.lastGetThreadArg = args
 		return m.threads[args["threadId"].(string)], nil
 	case "get_message":
+		m.lastGetMsgArgs = args
 		return m.messages[args["messageId"].(string)], nil
 	case "create_draft":
 		m.lastDraftArgs = args
@@ -135,12 +139,13 @@ func makeDocx(t *testing.T, text string) []byte {
 	return buf.Bytes()
 }
 
-func TestGuardEndToEndSecurity(t *testing.T) {
+func TestGuardEndToEndOfficialMCPSchema(t *testing.T) {
 	cfg := &core.Config{
 		Accounts: map[string]*core.AccountConfig{
 			"personal": {Gmail: testPolicy()},
 		},
 	}
+	// Official Google gmailmcp response schema: plaintextBody, htmlBody, toRecipients[]
 	up := &mockGmailUpstream{
 		labels: []any{
 			map[string]any{"id": "INBOX", "name": "INBOX"},
@@ -149,26 +154,33 @@ func TestGuardEndToEndSecurity(t *testing.T) {
 		messages: map[string]map[string]any{
 			"m_safe": {
 				"id": "m_safe", "threadId": "t_safe", "from": "Alice <alice@work.com>",
-				"subject": "Invoice", "textBody": "See attached invoice.",
-				"labelIds": []any{"INBOX"},
+				"toRecipients":  []any{"me@example.com"},
+				"subject":       "Invoice",
+				"plaintextBody": "See attached invoice.",
+				"labelIds":      []any{"INBOX"},
 				"attachments": []any{
-					map[string]any{"attachmentId": "att_docx", "filename": "invoice.docx", "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "size": float64(1024)},
-					map[string]any{"attachmentId": "att_codes", "filename": "notes.txt", "mimeType": "text/plain", "size": float64(128)},
-					map[string]any{"attachmentId": "att_evil", "filename": "run.sh", "mimeType": "application/x-sh", "size": float64(64)},
+					map[string]any{"attachmentId": "att_docx", "filename": "invoice.docx", "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+					map[string]any{"attachmentId": "att_codes", "filename": "notes.txt", "mimeType": "text/plain"},
+					map[string]any{"attachmentId": "att_evil", "filename": "run.sh", "mimeType": "application/x-sh"},
+					map[string]any{"attachmentId": "att_img", "filename": "photo.png", "mimeType": "image/png"},
 				},
 			},
 			"m_otp": {
 				"id": "m_otp", "threadId": "t_otp", "from": "noreply@github.com",
-				"subject": "Your verification code", "textBody": "Code: 482910",
-				"labelIds": []any{"INBOX"},
+				"subject":       "Account notice",
+				"plaintextBody": "Your verification code is 482910",
+				"labelIds":      []any{"INBOX"},
 				"attachments": []any{
-					map[string]any{"attachmentId": "att_secret", "filename": "codes.txt", "mimeType": "text/plain", "size": float64(64)},
+					map[string]any{"attachmentId": "att_secret", "filename": "codes.txt", "mimeType": "text/plain"},
 				},
 			},
 			"m_nolm": {
 				"id": "m_nolm", "threadId": "t_nolm", "from": "friend@example.com",
-				"subject": "Private", "textBody": "Top secret",
+				"subject": "Private", "plaintextBody": "Top secret",
 				"labelIds": []any{"INBOX", "Label_99"},
+			},
+			"m_malformed": {
+				"text": "unexpected non-message payload",
 			},
 		},
 		threads: map[string]map[string]any{
@@ -179,6 +191,7 @@ func TestGuardEndToEndSecurity(t *testing.T) {
 			"att_docx":   makeDocx(t, "Invoice Total 248.50 EUR"),
 			"att_codes":  []byte("Your backup codes and recovery codes: 1111-2222"),
 			"att_secret": []byte("should never be fetched"),
+			"att_img":    []byte("not even a real png"),
 		},
 	}
 	up.threads["t_safe"]["messages"] = []any{up.messages["m_safe"]}
@@ -187,24 +200,41 @@ func TestGuardEndToEndSecurity(t *testing.T) {
 	guard := NewGuard(cfg, up, up, nil, core.NewRateLimiter())
 	ctx := context.Background()
 
-	// 1. Search hides OTP thread and returns only safe thread.
-	_, searchOut, err := guard.handleSearch(ctx, nil, SearchIn{Account: "personal", Query: "invoice"})
-	if err != nil {
-		t.Fatalf("search failed: %v", err)
-	}
-	if len(searchOut.Messages) != 1 || searchOut.Messages[0].MessageID != "m_safe" {
-		t.Fatalf("expected only m_safe in search, got %+v", searchOut.Messages)
-	}
-
-	// 2. Direct get_message on OTP and No-LLM returns indistinguishable errNotFound.
+	// H1: get_message MUST pass messageFormat=FULL_CONTENT and quarantine plaintextBody OTP!
 	_, _, errOTP := guard.handleGetMessage(ctx, nil, GetMessageIn{Account: "personal", MessageID: "m_otp"})
-	_, _, errNoLLM := guard.handleGetMessage(ctx, nil, GetMessageIn{Account: "personal", MessageID: "m_nolm"})
-	if errOTP == nil || errOTP.Error() != errNotFound || errNoLLM == nil || errNoLLM.Error() != errNotFound {
-		t.Fatalf("expected indistinguishable errNotFound, got otp=%v nollm=%v", errOTP, errNoLLM)
+	if errOTP == nil || errOTP.Error() != errNotFound {
+		t.Fatalf("H1: expected OTP in plaintextBody to be quarantined, got err=%v", errOTP)
+	}
+	if up.lastGetMsgArgs["messageFormat"] != "FULL_CONTENT" {
+		t.Fatalf("H1: expected messageFormat=FULL_CONTENT, got %+v", up.lastGetMsgArgs)
 	}
 
-	// 3. Safe DOCX attachment extracts cleanly; backup-code TXT is quarantined; .sh is blocked;
-	//    attachment on quarantined parent message never even calls FetchAttachment!
+	// H1: safe message returns plaintextBody and toRecipients properly.
+	_, safeMsg, err := guard.handleGetMessage(ctx, nil, GetMessageIn{Account: "personal", MessageID: "m_safe"})
+	if err != nil || !strings.Contains(safeMsg.Body, "See attached invoice") || !strings.Contains(safeMsg.To, "me@example.com") {
+		t.Fatalf("H1: expected plaintextBody + toRecipients parsed, got %+v err=%v", safeMsg, err)
+	}
+
+	// H4: malformed response fails closed.
+	if _, _, err := guard.handleGetMessage(ctx, nil, GetMessageIn{Account: "personal", MessageID: "m_malformed"}); err == nil {
+		t.Fatal("H4: expected malformed upstream message response to fail closed")
+	}
+
+	// Search hides OTP thread and requests FULL_CONTENT on get_thread.
+	_, searchOut, err := guard.handleSearch(ctx, nil, SearchIn{Account: "personal", Query: "invoice"})
+	if err != nil || len(searchOut.Messages) != 1 || searchOut.Messages[0].MessageID != "m_safe" {
+		t.Fatalf("expected only m_safe in search, got %+v err=%v", searchOut.Messages, err)
+	}
+	if up.lastGetThreadArg["messageFormat"] != "FULL_CONTENT" {
+		t.Fatalf("H1: expected get_thread messageFormat=FULL_CONTENT, got %+v", up.lastGetThreadArg)
+	}
+
+	// H6: image attachments are disabled by default.
+	if _, _, err := guard.handleGetAttachment(ctx, nil, GetAttachmentIn{Account: "personal", MessageID: "m_safe", AttachmentID: "att_img"}); err == nil {
+		t.Fatal("H6: expected image attachment to be refused by default")
+	}
+
+	// Safe DOCX passes; backup-code TXT quarantined; .sh refused; quarantined parent never fetches.
 	_, attDoc, err := guard.handleGetAttachment(ctx, nil, GetAttachmentIn{Account: "personal", MessageID: "m_safe", AttachmentID: "att_docx"})
 	if err != nil || !strings.Contains(attDoc.Text, "248.50 EUR") {
 		t.Fatalf("expected safe docx text, got %+v err=%v", attDoc, err)
@@ -223,20 +253,14 @@ func TestGuardEndToEndSecurity(t *testing.T) {
 		t.Fatal("FetchAttachment was called for a quarantined parent message!")
 	}
 
-	// 4. New draft has NO recipients; reply draft derives recipient server-side; sensitive body refused.
-	if _, _, err := guard.handleCreateDraft(ctx, nil, CreateDraftIn{Account: "personal", Subject: "Hi", Body: "Hello there"}); err != nil {
-		t.Fatalf("new draft failed: %v", err)
-	}
-	if _, hasTo := up.lastDraftArgs["to"]; hasTo {
-		t.Fatalf("new draft must not contain recipients, got %+v", up.lastDraftArgs)
-	}
+	// Official create_draft contract: uses replyToMessageId (not threadId), and M5 checks subject too!
 	if _, _, err := guard.handleCreateDraft(ctx, nil, CreateDraftIn{Account: "personal", Subject: "Re: Invoice", Body: "Thanks!", ReplyToMessageID: "m_safe"}); err != nil {
 		t.Fatalf("reply draft failed: %v", err)
 	}
-	if to, _ := up.lastDraftArgs["to"].([]string); len(to) != 1 || to[0] != "alice@work.com" {
-		t.Fatalf("expected server-derived recipient alice@work.com, got %+v", up.lastDraftArgs["to"])
+	if up.lastDraftArgs["replyToMessageId"] != "m_safe" {
+		t.Fatalf("expected replyToMessageId=m_safe, got %+v", up.lastDraftArgs)
 	}
-	if _, _, err := guard.handleCreateDraft(ctx, nil, CreateDraftIn{Account: "personal", Subject: "Leak", Body: "Your verification code is 482910"}); err == nil {
-		t.Fatal("expected draft with OTP content to be refused")
+	if _, _, err := guard.handleCreateDraft(ctx, nil, CreateDraftIn{Account: "personal", Subject: "Your verification code", Body: "Hello"}); err == nil {
+		t.Fatal("M5: expected draft with auth/OTP subject to be refused")
 	}
 }

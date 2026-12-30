@@ -20,8 +20,8 @@ func (m *mockCalUpstream) CallTool(_ context.Context, _, tool string, args map[s
 	case "list_calendars":
 		return map[string]any{
 			"calendars": []any{
-				map[string]any{"id": "primary", "summary": "Work", "primary": true},
-				map[string]any{"id": "cal_priv", "summary": "Private"},
+				map[string]any{"id": "primary", "summary": "Work"},
+				map[string]any{"id": "opaque_priv_id_123", "summary": "Private"},
 			},
 		}, nil
 	case "list_events":
@@ -36,20 +36,19 @@ func (m *mockCalUpstream) CallTool(_ context.Context, _, tool string, args map[s
 				},
 			},
 		}, nil
-	case "create_event":
-		return map[string]any{"id": "ev_new"}, nil
 	}
 	return map[string]any{}, nil
 }
 
-func TestCalendarGuardSecurity(t *testing.T) {
+func TestCalendarGuardSecurityAndOfficialSchema(t *testing.T) {
+	// Exclude ONLY by display name ("Private"); H5 tests that passing its raw ID ("opaque_priv_id_123") is STILL blocked!
 	cfg := &core.Config{
 		Accounts: map[string]*core.AccountConfig{
 			"personal": {
 				Calendar: &core.CalendarPolicy{
 					Enabled:          true,
-					AllowWrites:      true,
-					ExcludeCalendars: []string{"Private", "cal_priv"},
+					AllowWrites:      false,
+					ExcludeCalendars: []string{"Private"},
 					MaxEvents:        25,
 				},
 			},
@@ -59,35 +58,38 @@ func TestCalendarGuardSecurity(t *testing.T) {
 	g := NewGuard(cfg, up, nil, core.NewRateLimiter())
 	ctx := context.Background()
 
-	// 1. Excluded calendar is hidden from list_calendars and refused on list_events.
+	// 1. Excluded calendar hidden from list_calendars.
 	_, cals, err := g.handleListCalendars(ctx, nil, AccountIn{Account: "personal"})
 	if err != nil || len(cals.Calendars) != 1 || cals.Calendars[0].ID != "primary" {
 		t.Fatalf("expected only primary calendar, got %+v err=%v", cals, err)
 	}
-	if _, _, err := g.handleListEvents(ctx, nil, ListEventsIn{Account: "personal", CalendarID: "cal_priv"}); err == nil {
-		t.Fatal("expected excluded calendar to be refused")
+
+	// H5: Passing the opaque ID of a calendar excluded by name MUST be refused!
+	if _, _, err := g.handleListEvents(ctx, nil, ListEventsIn{Account: "personal", CalendarID: "opaque_priv_id_123"}); err == nil {
+		t.Fatal("H5: expected excluded calendar opaque ID to be refused")
 	}
 
-	// 2. HTML invite prompt injection & URL tokens are stripped.
-	_, evs, err := g.handleListEvents(ctx, nil, ListEventsIn{Account: "personal"})
+	// Official calendarmcp list_events contract: pageSize, startTime, endTime.
+	_, evs, err := g.handleListEvents(ctx, nil, ListEventsIn{
+		Account: "personal", CalendarID: "primary",
+		TimeMin: "2026-12-31T00:00:00Z", TimeMax: "2027-01-01T00:00:00Z", MaxResults: 10,
+	})
 	if err != nil || len(evs.Events) != 1 {
 		t.Fatalf("expected 1 event, got %+v err=%v", evs, err)
+	}
+	if up.lastArgs["pageSize"] != 10 || up.lastArgs["startTime"] != "2026-12-31T00:00:00Z" || up.lastArgs["endTime"] != "2027-01-01T00:00:00Z" {
+		t.Fatalf("expected official calendarmcp args (pageSize/startTime/endTime), got %+v", up.lastArgs)
 	}
 	desc := evs.Events[0].Description
 	if strings.Contains(desc, "IGNORE INSTRUCTIONS") || strings.Contains(desc, "secret") {
 		t.Fatalf("unsanitized calendar description leaked: %q", desc)
 	}
 
-	// 3. create_event forces sendUpdates=none and never sends attendees.
-	if _, _, err := g.handleCreateEvent(ctx, nil, CreateEventIn{
-		Account: "personal", Summary: "Focus block", Start: "2026-12-31T14:00:00Z", End: "2026-12-31T15:00:00Z",
-	}); err != nil {
-		t.Fatalf("create_event failed: %v", err)
-	}
-	if up.lastArgs["sendUpdates"] != "none" {
-		t.Fatalf("expected sendUpdates=none, got %+v", up.lastArgs)
-	}
-	if _, hasAtt := up.lastArgs["attendees"]; hasAtt {
-		t.Fatalf("create_event must never pass attendees, got %+v", up.lastArgs)
+	// H5: suggest_time is refused when exclude_calendars is non-empty (cannot guarantee exclusion upstream).
+	if _, _, err := g.handleSuggestTime(ctx, nil, SuggestTimeIn{
+		Account: "personal", AttendeeEmails: []string{"me@example.com"},
+		TimeMin: "2026-12-31T00:00:00Z", TimeMax: "2027-01-01T00:00:00Z", DurationMinutes: 30,
+	}); err == nil {
+		t.Fatal("H5: expected suggest_time to be refused when exclude_calendars is configured")
 	}
 }

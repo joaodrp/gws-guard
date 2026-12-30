@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/mail"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/joaodrp/gws-guard/internal/core"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -39,8 +41,15 @@ type Guard struct {
 	limiter  *core.RateLimiter
 
 	labelMu        sync.Mutex
-	excludeLabelID map[string]string // account -> resolved Gmail label ID
+	excludeLabelID map[string]cachedLabel // account -> resolved Gmail label ID with TTL
 }
+
+type cachedLabel struct {
+	id        string
+	expiresAt time.Time
+}
+
+const labelCacheTTL = 5 * time.Minute
 
 func NewGuard(cfg *core.Config, upstream core.UpstreamCaller, attFetch core.AttachmentFetcher, audit *core.AuditLogger, limiter *core.RateLimiter) *Guard {
 	accs := make(map[string]*core.GmailPolicy)
@@ -55,7 +64,7 @@ func NewGuard(cfg *core.Config, upstream core.UpstreamCaller, attFetch core.Atta
 		attFetch:       attFetch,
 		audit:          audit,
 		limiter:        limiter,
-		excludeLabelID: make(map[string]string),
+		excludeLabelID: make(map[string]cachedLabel),
 	}
 }
 
@@ -283,11 +292,14 @@ func (g *Guard) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in Sea
 		if len(hits) >= limit {
 			break
 		}
-		tRaw, err := g.upstream.CallTool(ctx, in.Account, "get_thread", map[string]any{"threadId": tid})
+		tRaw, err := g.upstream.CallTool(ctx, in.Account, "get_thread", map[string]any{
+			"threadId":      tid,
+			"messageFormat": "FULL_CONTENT",
+		})
 		if err != nil {
 			continue
 		}
-		msgs := extractThreadMessages(tRaw)
+		msgs := extractThreadMessages(tRaw, pol.AllowImageAttachments)
 		// Inspect every message in the thread; pick the latest non-quarantined message.
 		var latestSafe *parsedMessage
 		threadHasQuarantined := false
@@ -327,11 +339,18 @@ func (g *Guard) handleGetMessage(ctx context.Context, _ *mcp.CallToolRequest, in
 	if err != nil {
 		return nil, SanitizedMessage{}, errors.New("unable to verify exclusion label policy")
 	}
-	raw, err := g.upstream.CallTool(ctx, in.Account, "get_message", map[string]any{"messageId": in.MessageID})
+	raw, err := g.upstream.CallTool(ctx, in.Account, "get_message", map[string]any{
+		"messageId":     in.MessageID,
+		"messageFormat": "FULL_CONTENT",
+	})
 	if err != nil {
 		return nil, SanitizedMessage{}, errors.New(errNotFound)
 	}
-	pm := parseMessageMap(raw)
+	pm, ok := parseMessageMap(raw, pol.AllowImageAttachments)
+	if !ok {
+		g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_get_message", Outcome: "error", Reason: "malformed_upstream_message"})
+		return nil, SanitizedMessage{}, errors.New(errNotFound)
+	}
 	qd := Classify(pm.toInput(), pol, excludeID)
 	if qd.Quarantined {
 		g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_get_message", Outcome: "quarantined", Reason: qd.Reason})
@@ -350,11 +369,14 @@ func (g *Guard) handleGetThread(ctx context.Context, _ *mcp.CallToolRequest, in 
 	if err != nil {
 		return nil, SanitizedThread{}, errors.New("unable to verify exclusion label policy")
 	}
-	raw, err := g.upstream.CallTool(ctx, in.Account, "get_thread", map[string]any{"threadId": in.ThreadID})
+	raw, err := g.upstream.CallTool(ctx, in.Account, "get_thread", map[string]any{
+		"threadId":      in.ThreadID,
+		"messageFormat": "FULL_CONTENT",
+	})
 	if err != nil {
 		return nil, SanitizedThread{}, errors.New(errNotFound)
 	}
-	msgs := extractThreadMessages(raw)
+	msgs := extractThreadMessages(raw, pol.AllowImageAttachments)
 	safe := make([]SanitizedMessage, 0, len(msgs))
 	blocked := 0
 	for _, pm := range msgs {
@@ -386,11 +408,17 @@ func (g *Guard) handleGetAttachment(ctx context.Context, _ *mcp.CallToolRequest,
 		return nil, AttachmentContent{}, errors.New("unable to verify exclusion label policy")
 	}
 	// Fail-closed: re-fetch and re-classify parent message before touching attachment bytes.
-	raw, err := g.upstream.CallTool(ctx, in.Account, "get_message", map[string]any{"messageId": in.MessageID})
+	raw, err := g.upstream.CallTool(ctx, in.Account, "get_message", map[string]any{
+		"messageId":     in.MessageID,
+		"messageFormat": "FULL_CONTENT",
+	})
 	if err != nil {
 		return nil, AttachmentContent{}, errors.New(errNotFound)
 	}
-	pm := parseMessageMap(raw)
+	pm, ok := parseMessageMap(raw, pol.AllowImageAttachments)
+	if !ok {
+		return nil, AttachmentContent{}, errors.New(errNotFound)
+	}
 	if qd := Classify(pm.toInput(), pol, excludeID); qd.Quarantined {
 		g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_get_attachment", Outcome: "quarantined", Reason: qd.Reason})
 		return nil, AttachmentContent{}, errors.New(errNotFound)
@@ -405,10 +433,10 @@ func (g *Guard) handleGetAttachment(ctx context.Context, _ *mcp.CallToolRequest,
 	if meta == nil {
 		return nil, AttachmentContent{}, errors.New(errNotFound)
 	}
-	if meta.Size > pol.MaxAttachmentBytes {
+	if meta.Size > 0 && meta.Size > pol.MaxAttachmentBytes {
 		return nil, AttachmentContent{}, fmt.Errorf("attachment exceeds size limit (%d bytes)", pol.MaxAttachmentBytes)
 	}
-	if _, ok := IsAllowedAttachment(meta.Filename, meta.MimeType); !ok {
+	if _, ok := IsAllowedAttachment(meta.Filename, meta.MimeType, pol.AllowImageAttachments); !ok {
 		g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_get_attachment", Outcome: "blocked", Reason: "disallowed_mime"})
 		return nil, AttachmentContent{}, errors.New("attachment file type is not allowed")
 	}
@@ -417,7 +445,7 @@ func (g *Guard) handleGetAttachment(ctx context.Context, _ *mcp.CallToolRequest,
 	if err != nil {
 		return nil, AttachmentContent{}, errors.New("failed to fetch attachment")
 	}
-	processed, qd, err := ProcessAttachment(ctx, meta.Filename, meta.MimeType, bytesData)
+	processed, qd, err := ProcessAttachment(ctx, meta.Filename, meta.MimeType, bytesData, pol.AllowImageAttachments)
 	if err != nil {
 		return nil, AttachmentContent{}, err
 	}
@@ -446,8 +474,13 @@ func (g *Guard) handleCreateDraft(ctx context.Context, _ *mcp.CallToolRequest, i
 	if subject == "" || body == "" {
 		return nil, CreateDraftOut{}, errors.New("subject and body are required")
 	}
-	if strings.Contains(body, "[REDACTED:") || ClassifyText(body).Quarantined {
-		g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_create_draft", Outcome: "blocked", Reason: "sensitive_draft_body"})
+	// M5: Validate BOTH subject and body for sensitive/auth content, secrets, and auth URLs.
+	combinedDraft := subject + "\n" + body
+	if strings.Contains(combinedDraft, "[REDACTED:") ||
+		ClassifyText(combinedDraft).Quarantined ||
+		hasAuthURLInText(combinedDraft) ||
+		core.MaskSecrets(combinedDraft) != combinedDraft {
+		g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_create_draft", Outcome: "blocked", Reason: "sensitive_draft_content"})
 		return nil, CreateDraftOut{}, errors.New("refusing to create draft containing sensitive/auth content")
 	}
 
@@ -461,20 +494,27 @@ func (g *Guard) handleCreateDraft(ctx context.Context, _ *mcp.CallToolRequest, i
 		if err != nil {
 			return nil, CreateDraftOut{}, errors.New("unable to verify exclusion label policy")
 		}
-		raw, err := g.upstream.CallTool(ctx, in.Account, "get_message", map[string]any{"messageId": in.ReplyToMessageID})
+		raw, err := g.upstream.CallTool(ctx, in.Account, "get_message", map[string]any{
+			"messageId":     in.ReplyToMessageID,
+			"messageFormat": "FULL_CONTENT",
+		})
 		if err != nil {
 			return nil, CreateDraftOut{}, errors.New(errNotFound)
 		}
-		pm := parseMessageMap(raw)
+		pm, ok := parseMessageMap(raw, pol.AllowImageAttachments)
+		if !ok {
+			return nil, CreateDraftOut{}, errors.New(errNotFound)
+		}
 		if qd := Classify(pm.toInput(), pol, excludeID); qd.Quarantined {
 			return nil, CreateDraftOut{}, errors.New(errNotFound)
 		}
-		replyAddr, _ := parseSender(pm.From)
-		if replyAddr != "" {
-			args["to"] = []string{replyAddr}
-			args["threadId"] = pm.ThreadID
-			notice = "Reply draft saved with server-derived recipient from the original thread; review and send manually in Gmail."
+		parsedAddr, parseErr := mail.ParseAddress(strings.TrimSpace(pm.From))
+		if parseErr != nil || parsedAddr.Address == "" {
+			return nil, CreateDraftOut{}, errors.New("unable to derive valid reply recipient")
 		}
+		args["to"] = []string{strings.ToLower(strings.TrimSpace(parsedAddr.Address))}
+		args["replyToMessageId"] = in.ReplyToMessageID
+		notice = "Reply draft saved with server-derived recipient from the original thread; review and send manually in Gmail."
 	}
 
 	res, err := g.upstream.CallTool(ctx, in.Account, "create_draft", args)
@@ -482,9 +522,10 @@ func (g *Guard) handleCreateDraft(ctx context.Context, _ *mcp.CallToolRequest, i
 		g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_create_draft", Outcome: "error"})
 		return nil, CreateDraftOut{}, errors.New("upstream draft creation failed")
 	}
-	draftID, _ := res["id"].(string)
+	draftID := strField(res, "id", "draftId")
 	if draftID == "" {
-		draftID, _ = res["draftId"].(string)
+		g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_create_draft", Outcome: "error", Reason: "missing_draft_id"})
+		return nil, CreateDraftOut{}, errors.New("upstream did not return a draft ID")
 	}
 	g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_create_draft", Outcome: "ok"})
 	return nil, CreateDraftOut{DraftID: draftID, Notice: notice}, nil
@@ -501,10 +542,11 @@ func (g *Guard) policyFor(account string) (*core.GmailPolicy, error) {
 }
 
 func (g *Guard) resolveExcludeLabelID(ctx context.Context, account string, pol *core.GmailPolicy) (string, error) {
+	now := time.Now()
 	g.labelMu.Lock()
-	if id, ok := g.excludeLabelID[account]; ok {
+	if c, ok := g.excludeLabelID[account]; ok && now.Before(c.expiresAt) {
 		g.labelMu.Unlock()
-		return id, nil
+		return c.id, nil
 	}
 	g.labelMu.Unlock()
 
@@ -512,19 +554,18 @@ func (g *Guard) resolveExcludeLabelID(ctx context.Context, account string, pol *
 	if err != nil {
 		return "", err
 	}
+	if _, hasLabels := raw["labels"]; !hasLabels {
+		return "", errors.New("malformed list_labels response")
+	}
 	for _, l := range parseLabels(raw) {
 		if strings.EqualFold(l.Name, pol.ExcludeLabel) {
 			g.labelMu.Lock()
-			g.excludeLabelID[account] = l.ID
+			g.excludeLabelID[account] = cachedLabel{id: l.ID, expiresAt: now.Add(labelCacheTTL)}
 			g.labelMu.Unlock()
 			return l.ID, nil
 		}
 	}
-	// Label not created yet in Gmail: cache empty string (no message can carry it yet),
-	// while still failing closed on upstream errors above.
-	g.labelMu.Lock()
-	g.excludeLabelID[account] = ""
-	g.labelMu.Unlock()
+	// Label does not exist yet: do not cache indefinitely so newly created No-LLM labels take effect promptly.
 	return "", nil
 }
 
@@ -615,27 +656,45 @@ func extractThreadIDs(raw map[string]any) []string {
 	return out
 }
 
-func extractThreadMessages(raw map[string]any) []parsedMessage {
+func extractThreadMessages(raw map[string]any, allowImages bool) []parsedMessage {
 	arr, _ := raw["messages"].([]any)
 	out := make([]parsedMessage, 0, len(arr))
 	for _, item := range arr {
 		if m, ok := item.(map[string]any); ok {
-			out = append(out, parseMessageMap(m))
+			if pm, valid := parseMessageMap(m, allowImages); valid {
+				out = append(out, pm)
+			}
 		}
 	}
 	return out
 }
 
-func parseMessageMap(m map[string]any) parsedMessage {
+func parseMessageMap(m map[string]any, allowImages bool) (parsedMessage, bool) {
+	id := strField(m, "id", "messageId")
+	if id == "" {
+		return parsedMessage{}, false
+	}
+	to := strField(m, "to")
+	if to == "" {
+		if arr, ok := m["toRecipients"].([]any); ok {
+			parts := make([]string, 0, len(arr))
+			for _, v := range arr {
+				if s, ok := v.(string); ok && s != "" {
+					parts = append(parts, s)
+				}
+			}
+			to = strings.Join(parts, ", ")
+		}
+	}
 	pm := parsedMessage{
-		ID:        strField(m, "id", "messageId"),
+		ID:        id,
 		ThreadID:  strField(m, "threadId", "thread_id"),
 		From:      strField(m, "from", "sender"),
-		To:        strField(m, "to"),
+		To:        to,
 		Date:      strField(m, "date", "internalDate"),
 		Subject:   strField(m, "subject"),
 		Snippet:   strField(m, "snippet"),
-		PlainBody: strField(m, "textBody", "plainBody", "body", "text"),
+		PlainBody: strField(m, "plaintextBody", "textBody", "plainBody", "body", "text"),
 		HTMLBody:  strField(m, "htmlBody", "html"),
 	}
 	if lids, ok := m["labelIds"].([]any); ok {
@@ -653,7 +712,7 @@ func parseMessageMap(m map[string]any) parsedMessage {
 			}
 			fn := strField(am, "filename", "name")
 			mt := strField(am, "mimeType", "mime_type")
-			_, allowed := IsAllowedAttachment(fn, mt)
+			_, allowed := IsAllowedAttachment(fn, mt, allowImages)
 			var sz int64
 			if f, ok := am["size"].(float64); ok {
 				sz = int64(f)
@@ -667,5 +726,5 @@ func parseMessageMap(m map[string]any) parsedMessage {
 			})
 		}
 	}
-	return pm
+	return pm, true
 }

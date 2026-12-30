@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/joaodrp/gws-guard/internal/core"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -16,14 +18,23 @@ const (
 	ScopeCalendarEventsOwned = "https://www.googleapis.com/auth/calendar.events.owned"
 
 	errNotFound = "calendar or event not found"
+	calCacheTTL = 5 * time.Minute
 )
 
 // RequiredScopes returns minimal OAuth scopes for a Calendar policy.
+// Calendar stays read-only by default because Google's Calendar MCP create_event
+// currently requires broader scopes that also allow deletion.
 func RequiredScopes(p *core.CalendarPolicy) []string {
 	if p != nil && p.AllowWrites {
 		return []string{ScopeCalendarReadonly, ScopeCalendarEventsOwned}
 	}
 	return []string{ScopeCalendarReadonly}
+}
+
+type cachedAllowedCals struct {
+	ids       map[string]bool
+	list      []CalendarInfo
+	expiresAt time.Time
 }
 
 // Guard implements core.ServiceGuard for Google Calendar.
@@ -32,6 +43,9 @@ type Guard struct {
 	upstream core.UpstreamCaller
 	audit    *core.AuditLogger
 	limiter  *core.RateLimiter
+
+	mu      sync.Mutex
+	allowed map[string]cachedAllowedCals
 }
 
 func NewGuard(cfg *core.Config, upstream core.UpstreamCaller, audit *core.AuditLogger, limiter *core.RateLimiter) *Guard {
@@ -46,6 +60,7 @@ func NewGuard(cfg *core.Config, upstream core.UpstreamCaller, audit *core.AuditL
 		upstream: upstream,
 		audit:    audit,
 		limiter:  limiter,
+		allowed:  make(map[string]cachedAllowedCals),
 	}
 }
 
@@ -77,7 +92,7 @@ func (g *Guard) RegisterTools(s *mcp.Server) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "calendar_suggest_time",
-		Description: "Suggest free meeting times across allowed calendars.",
+		Description: "Suggest free meeting times (disabled when calendar exclusions are configured).",
 	}, g.handleSuggestTime)
 
 	anyWrites := false
@@ -89,7 +104,7 @@ func (g *Guard) RegisterTools(s *mcp.Server) {
 	if anyWrites {
 		mcp.AddTool(s, &mcp.Tool{
 			Name:        "calendar_create_event",
-			Description: "Create a personal calendar hold/reminder (no external attendees, no email invites sent, no deletions).",
+			Description: "Create a personal calendar hold/reminder (no external attendees, notificationLevel=NONE, no deletions).",
 		}, g.handleCreateEvent)
 	}
 }
@@ -113,7 +128,6 @@ type CalendarInfo struct {
 	ID       string `json:"id"`
 	Summary  string `json:"summary"`
 	TimeZone string `json:"time_zone,omitempty"`
-	Primary  bool   `json:"primary,omitempty"`
 }
 
 type ListCalendarsOut struct {
@@ -123,9 +137,9 @@ type ListCalendarsOut struct {
 type ListEventsIn struct {
 	Account    string `json:"account" jsonschema:"Configured account name"`
 	CalendarID string `json:"calendar_id,omitempty" jsonschema:"Calendar ID (default: primary)"`
-	TimeMin    string `json:"time_min,omitempty" jsonschema:"RFC3339 lower bound"`
-	TimeMax    string `json:"time_max,omitempty" jsonschema:"RFC3339 upper bound"`
-	MaxResults int    `json:"max_results,omitempty" jsonschema:"Maximum events to return"`
+	TimeMin    string `json:"time_min,omitempty" jsonschema:"RFC3339 lower bound (startTime)"`
+	TimeMax    string `json:"time_max,omitempty" jsonschema:"RFC3339 upper bound (endTime)"`
+	MaxResults int    `json:"max_results,omitempty" jsonschema:"Maximum events to return (pageSize)"`
 }
 
 type SanitizedEvent struct {
@@ -149,14 +163,15 @@ type GetEventIn struct {
 }
 
 type SuggestTimeIn struct {
-	Account         string `json:"account" jsonschema:"Configured account name"`
-	TimeMin         string `json:"time_min" jsonschema:"RFC3339 range start"`
-	TimeMax         string `json:"time_max" jsonschema:"RFC3339 range end"`
-	DurationMinutes int    `json:"duration_minutes" jsonschema:"Desired slot duration in minutes"`
+	Account         string   `json:"account" jsonschema:"Configured account name"`
+	AttendeeEmails  []string `json:"attendee_emails" jsonschema:"Attendee email addresses to check availability for"`
+	TimeMin         string   `json:"time_min" jsonschema:"RFC3339 range start (startTime)"`
+	TimeMax         string   `json:"time_max" jsonschema:"RFC3339 range end (endTime)"`
+	DurationMinutes int      `json:"duration_minutes" jsonschema:"Desired slot duration in minutes"`
 }
 
 type SuggestTimeOut struct {
-	Slots []map[string]any `json:"slots"`
+	TimeSlots []map[string]any `json:"time_slots"`
 }
 
 type CreateEventIn struct {
@@ -164,8 +179,8 @@ type CreateEventIn struct {
 	CalendarID  string `json:"calendar_id,omitempty" jsonschema:"Calendar ID (default: primary)"`
 	Summary     string `json:"summary" jsonschema:"Event title"`
 	Description string `json:"description,omitempty" jsonschema:"Plain-text event notes"`
-	Start       string `json:"start" jsonschema:"RFC3339 start time"`
-	End         string `json:"end" jsonschema:"RFC3339 end time"`
+	Start       string `json:"start" jsonschema:"RFC3339 startTime"`
+	End         string `json:"end" jsonschema:"RFC3339 endTime"`
 }
 
 type CreateEventOut struct {
@@ -193,35 +208,12 @@ func (g *Guard) handleListCalendars(ctx context.Context, _ *mcp.CallToolRequest,
 	if err != nil {
 		return nil, ListCalendarsOut{}, err
 	}
-	raw, err := g.upstream.CallTool(ctx, in.Account, "list_calendars", map[string]any{})
+	cals, err := g.resolveAllowedCalendars(ctx, in.Account, pol)
 	if err != nil {
 		return nil, ListCalendarsOut{}, errors.New("upstream list_calendars failed")
 	}
-	arr, _ := raw["calendars"].([]any)
-	if arr == nil {
-		arr, _ = raw["items"].([]any)
-	}
-	out := make([]CalendarInfo, 0, len(arr))
-	for _, item := range arr {
-		m, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		id := strField(m, "id", "calendarId")
-		summary := strField(m, "summary")
-		if isExcludedCalendar(id, summary, pol.ExcludeCalendars) {
-			continue
-		}
-		prim, _ := m["primary"].(bool)
-		out = append(out, CalendarInfo{
-			ID:       id,
-			Summary:  core.SanitizeText(summary),
-			TimeZone: strField(m, "timeZone"),
-			Primary:  prim,
-		})
-	}
-	g.audit.Log(core.AuditEvent{Service: "calendar", Account: in.Account, Tool: "calendar_list_calendars", Outcome: "ok", Count: len(out)})
-	return nil, ListCalendarsOut{Calendars: out}, nil
+	g.audit.Log(core.AuditEvent{Service: "calendar", Account: in.Account, Tool: "calendar_list_calendars", Outcome: "ok", Count: len(cals.list)})
+	return nil, ListCalendarsOut{Calendars: cals.list}, nil
 }
 
 func (g *Guard) handleListEvents(ctx context.Context, _ *mcp.CallToolRequest, in ListEventsIn) (*mcp.CallToolResult, ListEventsOut, error) {
@@ -233,7 +225,7 @@ func (g *Guard) handleListEvents(ctx context.Context, _ *mcp.CallToolRequest, in
 	if calID == "" {
 		calID = "primary"
 	}
-	if isExcludedCalendar(calID, calID, pol.ExcludeCalendars) {
+	if err := g.ensureCalendarPermitted(ctx, in.Account, pol, calID); err != nil {
 		g.audit.Log(core.AuditEvent{Service: "calendar", Account: in.Account, Tool: "calendar_list_events", Outcome: "blocked", Reason: "excluded_calendar"})
 		return nil, ListEventsOut{}, errors.New(errNotFound)
 	}
@@ -241,15 +233,16 @@ func (g *Guard) handleListEvents(ctx context.Context, _ *mcp.CallToolRequest, in
 	if limit <= 0 || limit > pol.MaxEvents {
 		limit = pol.MaxEvents
 	}
+	// Official calendarmcp list_events contract: calendarId, pageSize, startTime, endTime.
 	args := map[string]any{
 		"calendarId": calID,
-		"maxResults": limit,
+		"pageSize":   limit,
 	}
 	if in.TimeMin != "" {
-		args["timeMin"] = in.TimeMin
+		args["startTime"] = in.TimeMin
 	}
 	if in.TimeMax != "" {
-		args["timeMax"] = in.TimeMax
+		args["endTime"] = in.TimeMax
 	}
 	raw, err := g.upstream.CallTool(ctx, in.Account, "list_events", args)
 	if err != nil {
@@ -278,7 +271,7 @@ func (g *Guard) handleGetEvent(ctx context.Context, _ *mcp.CallToolRequest, in G
 	if calID == "" {
 		calID = "primary"
 	}
-	if isExcludedCalendar(calID, calID, pol.ExcludeCalendars) {
+	if err := g.ensureCalendarPermitted(ctx, in.Account, pol, calID); err != nil {
 		return nil, SanitizedEvent{}, errors.New(errNotFound)
 	}
 	raw, err := g.upstream.CallTool(ctx, in.Account, "get_event", map[string]any{
@@ -293,18 +286,32 @@ func (g *Guard) handleGetEvent(ctx context.Context, _ *mcp.CallToolRequest, in G
 }
 
 func (g *Guard) handleSuggestTime(ctx context.Context, _ *mcp.CallToolRequest, in SuggestTimeIn) (*mcp.CallToolResult, SuggestTimeOut, error) {
-	if _, err := g.policyFor(in.Account); err != nil {
+	pol, err := g.policyFor(in.Account)
+	if err != nil {
 		return nil, SuggestTimeOut{}, err
 	}
+	// H5: Disable suggest_time when exclude_calendars is configured because upstream
+	// cannot guarantee excluded calendars are omitted from availability calculations.
+	if len(pol.ExcludeCalendars) > 0 {
+		g.audit.Log(core.AuditEvent{Service: "calendar", Account: in.Account, Tool: "calendar_suggest_time", Outcome: "blocked", Reason: "exclusions_configured"})
+		return nil, SuggestTimeOut{}, errors.New("suggest_time is disabled while exclude_calendars is configured")
+	}
+	if len(in.AttendeeEmails) == 0 {
+		return nil, SuggestTimeOut{}, errors.New("attendee_emails is required")
+	}
 	raw, err := g.upstream.CallTool(ctx, in.Account, "suggest_time", map[string]any{
-		"timeMin":         in.TimeMin,
-		"timeMax":         in.TimeMax,
+		"attendeeEmails":  in.AttendeeEmails,
+		"startTime":       in.TimeMin,
+		"endTime":         in.TimeMax,
 		"durationMinutes": in.DurationMinutes,
 	})
 	if err != nil {
 		return nil, SuggestTimeOut{}, errors.New("upstream suggest_time failed")
 	}
-	arr, _ := raw["slots"].([]any)
+	arr, _ := raw["timeSlots"].([]any)
+	if arr == nil {
+		arr, _ = raw["slots"].([]any)
+	}
 	slots := make([]map[string]any, 0, len(arr))
 	for _, s := range arr {
 		if m, ok := s.(map[string]any); ok {
@@ -312,7 +319,7 @@ func (g *Guard) handleSuggestTime(ctx context.Context, _ *mcp.CallToolRequest, i
 		}
 	}
 	g.audit.Log(core.AuditEvent{Service: "calendar", Account: in.Account, Tool: "calendar_suggest_time", Outcome: "ok", Count: len(slots)})
-	return nil, SuggestTimeOut{Slots: slots}, nil
+	return nil, SuggestTimeOut{TimeSlots: slots}, nil
 }
 
 func (g *Guard) handleCreateEvent(ctx context.Context, _ *mcp.CallToolRequest, in CreateEventIn) (*mcp.CallToolResult, CreateEventOut, error) {
@@ -327,21 +334,21 @@ func (g *Guard) handleCreateEvent(ctx context.Context, _ *mcp.CallToolRequest, i
 	if calID == "" {
 		calID = "primary"
 	}
-	if isExcludedCalendar(calID, calID, pol.ExcludeCalendars) {
+	if err := g.ensureCalendarPermitted(ctx, in.Account, pol, calID); err != nil {
 		return nil, CreateEventOut{}, errors.New(errNotFound)
 	}
 	summary := strings.TrimSpace(core.StripInvisibleUnicode(in.Summary))
 	if summary == "" || in.Start == "" || in.End == "" {
 		return nil, CreateEventOut{}, errors.New("summary, start, and end are required")
 	}
-	// Hard policy: personal holds only — never pass attendees, always sendUpdates=none.
+	// Official calendarmcp create_event contract: startTime, endTime, notificationLevel=NONE, no attendees.
 	args := map[string]any{
-		"calendarId":  calID,
-		"summary":     summary,
-		"description": strings.TrimSpace(core.StripInvisibleUnicode(in.Description)),
-		"start":       in.Start,
-		"end":         in.End,
-		"sendUpdates": "none",
+		"calendarId":        calID,
+		"summary":           summary,
+		"description":       strings.TrimSpace(core.StripInvisibleUnicode(in.Description)),
+		"startTime":         in.Start,
+		"endTime":           in.End,
+		"notificationLevel": "NONE",
 	}
 	res, err := g.upstream.CallTool(ctx, in.Account, "create_event", args)
 	if err != nil {
@@ -349,10 +356,13 @@ func (g *Guard) handleCreateEvent(ctx context.Context, _ *mcp.CallToolRequest, i
 		return nil, CreateEventOut{}, errors.New("upstream create_event failed")
 	}
 	id := strField(res, "id", "eventId")
+	if id == "" {
+		return nil, CreateEventOut{}, errors.New("upstream did not return an event ID")
+	}
 	g.audit.Log(core.AuditEvent{Service: "calendar", Account: in.Account, Tool: "calendar_create_event", Outcome: "ok"})
 	return nil, CreateEventOut{
 		EventID: id,
-		Notice:  "Personal event created with no external attendees and sendUpdates=none.",
+		Notice:  "Personal event created with no external attendees and notificationLevel=NONE.",
 	}, nil
 }
 
@@ -364,6 +374,77 @@ func (g *Guard) policyFor(account string) (*core.CalendarPolicy, error) {
 		return nil, fmt.Errorf("unknown or disabled Calendar account %q", account)
 	}
 	return p, nil
+}
+
+// resolveAllowedCalendars fetches all pages of list_calendars and computes the
+// canonical set of permitted calendar IDs (H5).
+func (g *Guard) resolveAllowedCalendars(ctx context.Context, account string, pol *core.CalendarPolicy) (cachedAllowedCals, error) {
+	now := time.Now()
+	g.mu.Lock()
+	if c, ok := g.allowed[account]; ok && now.Before(c.expiresAt) {
+		g.mu.Unlock()
+		return c, nil
+	}
+	g.mu.Unlock()
+
+	ids := make(map[string]bool)
+	list := make([]CalendarInfo, 0)
+	pageToken := ""
+	for page := 0; page < 10; page++ {
+		args := map[string]any{}
+		if pageToken != "" {
+			args["pageToken"] = pageToken
+		}
+		raw, err := g.upstream.CallTool(ctx, account, "list_calendars", args)
+		if err != nil {
+			return cachedAllowedCals{}, err
+		}
+		arr, _ := raw["calendars"].([]any)
+		if arr == nil {
+			arr, _ = raw["items"].([]any)
+		}
+		for _, item := range arr {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			id := strField(m, "id", "calendarId")
+			summary := strField(m, "summary")
+			if id == "" || isExcludedCalendar(id, summary, pol.ExcludeCalendars) {
+				continue
+			}
+			ids[id] = true
+			list = append(list, CalendarInfo{
+				ID:       id,
+				Summary:  core.SanitizeText(summary),
+				TimeZone: strField(m, "timeZone"),
+			})
+		}
+		next := strField(raw, "nextPageToken")
+		if next == "" {
+			break
+		}
+		pageToken = next
+	}
+	entry := cachedAllowedCals{ids: ids, list: list, expiresAt: now.Add(calCacheTTL)}
+	g.mu.Lock()
+	g.allowed[account] = entry
+	g.mu.Unlock()
+	return entry, nil
+}
+
+func (g *Guard) ensureCalendarPermitted(ctx context.Context, account string, pol *core.CalendarPolicy, calID string) error {
+	if isExcludedCalendar(calID, calID, pol.ExcludeCalendars) {
+		return errors.New(errNotFound)
+	}
+	cals, err := g.resolveAllowedCalendars(ctx, account, pol)
+	if err != nil {
+		return errors.New(errNotFound)
+	}
+	if !cals.ids[calID] {
+		return errors.New(errNotFound)
+	}
+	return nil
 }
 
 func isExcludedCalendar(id, summary string, excluded []string) bool {

@@ -29,16 +29,16 @@ type QuarantineDecision struct {
 }
 
 var defaultSensitiveDomains = map[string]bool{
-	"accounts.google.com":  true,
-	"appleid.apple.com":    true,
-	"id.apple.com":         true,
+	"accounts.google.com":   true,
+	"appleid.apple.com":     true,
+	"id.apple.com":          true,
 	"account.microsoft.com": true,
-	"1password.com":        true,
-	"bitwarden.com":        true,
-	"auth0.com":            true,
-	"okta.com":             true,
-	"duo.com":              true,
-	"login.gov":            true,
+	"1password.com":         true,
+	"bitwarden.com":         true,
+	"auth0.com":             true,
+	"okta.com":              true,
+	"duo.com":               true,
+	"login.gov":             true,
 }
 
 var defaultSensitiveLocalParts = []string{
@@ -80,7 +80,7 @@ var (
 	}
 
 	// Auth URL path markers (inspected BEFORE URL scrubbing)
-	authURLPathRe = regexp.MustCompile(`(?i)/(reset[-_]?password|password[-_]?reset|forgot[-_]?password|magic[-_]?link|verify[-_]?email|confirm[-_]?login|auth/callback|one[-_]?time|otp|mfa|2fa|recover)`)
+	authURLPathRe  = regexp.MustCompile(`(?i)/(reset[-_]?password|password[-_]?reset|forgot[-_]?password|magic[-_]?link|verify[-_]?email|confirm[-_]?login|auth/callback|one[-_]?time|otp|mfa|2fa|recover)`)
 	authURLParamRe = regexp.MustCompile(`(?i)(^|&)(token|code|otp|reset|magic|verify|sig|signature|auth|nonce|secret)=`)
 
 	// Blocked search query terms (anti-oracle defense)

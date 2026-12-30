@@ -1,4 +1,6 @@
-# Copy to ~/.config/gws-guard/config.toml (mode 0600) and fill in your OAuth Client IDs.
+# Copy to ~/.config/gws-guard/config.toml (mode 0600) for stdio mode,
+# or /etc/gws-guard/config.toml (owned by gws-guard:gws-guard 0600) for systemd daemon mode.
+# For systemd mode (ProtectHome=yes), use /var/lib/gws-guard and /run/gws-guard/gws-guard.sock.
 # Use SEPARATE OAuth clients for Gmail and Calendar so revoking one never affects the other.
 
 data_dir = "~/.local/state/gws-guard"
@@ -15,6 +17,7 @@ client_id = "YOUR_PERSONAL_GMAIL_OAUTH_CLIENT_ID.apps.googleusercontent.com"
 client_secret_env = "GWS_GUARD_PERSONAL_GMAIL_SECRET"
 allow_drafts = true
 allow_attachments = true
+allow_image_attachments = false
 max_attachment_bytes = 10485760
 exclude_label = "No-LLM"
 blocked_domains = ["yourbank.example"]

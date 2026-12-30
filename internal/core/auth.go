@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -21,46 +22,60 @@ import (
 	"golang.org/x/oauth2/google"
 )
 
-// ForbiddenScopes are Google OAuth scopes that gws-guard refuses to store or use
-// regardless of what the user accidentally clicked on the consent screen.
+// ForbiddenScopes are Google OAuth scopes unconditionally refused regardless of policy.
 var ForbiddenScopes = map[string]string{
-	"https://mail.google.com/":                                 "full Gmail access including permanent delete and send",
-	"https://www.googleapis.com/auth/gmail.send":               "permits sending email directly",
-	"https://www.googleapis.com/auth/gmail.compose":            "permits sending email in addition to drafting",
-	"https://www.googleapis.com/auth/gmail.modify":             "permits sending and trashing email",
-	"https://www.googleapis.com/auth/gmail.settings.basic":     "permits creating auto-forwarding/filters",
-	"https://www.googleapis.com/auth/gmail.settings.sharing":   "permits changing forwarding/delegation",
-	"https://www.googleapis.com/auth/calendar":                 "full Calendar access including deleting events",
-	"https://www.googleapis.com/auth/calendar.events":          "permits deleting events and sending external invites",
+	"https://mail.google.com/":                               "full Gmail access including permanent delete and send",
+	"https://www.googleapis.com/auth/gmail.send":             "permits sending email directly",
+	"https://www.googleapis.com/auth/gmail.compose":          "permits sending email in addition to drafting",
+	"https://www.googleapis.com/auth/gmail.modify":           "permits sending and trashing email",
+	"https://www.googleapis.com/auth/gmail.messages":         "broad Gmail message mutation",
+	"https://www.googleapis.com/auth/gmail.messages.delete":  "permits deleting Gmail messages",
+	"https://www.googleapis.com/auth/gmail.drafts":           "permits sending/deleting drafts",
+	"https://www.googleapis.com/auth/gmail.settings.basic":   "permits creating auto-forwarding/filters",
+	"https://www.googleapis.com/auth/gmail.settings.filters": "permits creating auto-forwarding/filters",
+	"https://www.googleapis.com/auth/gmail.settings.sharing": "permits changing forwarding/delegation",
+	"https://www.googleapis.com/auth/calendar":               "full Calendar access including deleting events",
+	"https://www.googleapis.com/auth/calendar.events":        "permits deleting events and sending external invites",
 }
 
-// StoredToken holds an OAuth2 token along with the verified granted scopes.
+// StoredToken holds an OAuth2 token along with verified granted scopes and identity.
 type StoredToken struct {
 	Token         *oauth2.Token `json:"token"`
 	GrantedScopes []string      `json:"granted_scopes"`
+	ClientID      string        `json:"client_id,omitempty"`
 	Service       string        `json:"service"`
 	Account       string        `json:"account"`
 	UpdatedAt     time.Time     `json:"updated_at"`
 }
 
-// ValidateGrantedScopes fails closed if any forbidden scope is present or if
-// any required scope is missing.
+// ValidateGrantedScopes enforces an exact per-service, per-policy scope allowlist:
+// every required scope must be present, and NO extra or forbidden scope is permitted.
 func ValidateGrantedScopes(granted, required []string, extraForbidden map[string]string) error {
+	reqSet := make(map[string]bool, len(required))
+	for _, r := range required {
+		r = strings.TrimSpace(r)
+		if r != "" {
+			reqSet[r] = true
+		}
+	}
 	grantedSet := make(map[string]bool, len(granted))
 	for _, s := range granted {
 		s = strings.TrimSpace(s)
 		if s == "" {
 			continue
 		}
-		grantedSet[s] = true
 		if reason, bad := ForbiddenScopes[s]; bad {
 			return fmt.Errorf("refusing forbidden OAuth scope %q (%s)", s, reason)
 		}
 		if reason, bad := extraForbidden[s]; bad {
 			return fmt.Errorf("refusing forbidden OAuth scope %q (%s)", s, reason)
 		}
+		if !reqSet[s] {
+			return fmt.Errorf("refusing unexpected OAuth scope %q outside exact policy allowlist", s)
+		}
+		grantedSet[s] = true
 	}
-	for _, req := range required {
+	for req := range reqSet {
 		if !grantedSet[req] {
 			return fmt.Errorf("missing required OAuth scope %q", req)
 		}
@@ -82,7 +97,7 @@ func (ts *TokenStore) tokenPath(account, service string) string {
 	return filepath.Join(ts.dir, fmt.Sprintf("%s.%s.json", account, service))
 }
 
-// Save writes a validated token atomically with mode 0600.
+// Save writes a validated token atomically with mode 0600 using a unique temp file.
 func (ts *TokenStore) Save(st *StoredToken, requiredScopes []string, extraForbidden map[string]string) error {
 	if err := ValidateGrantedScopes(st.GrantedScopes, requiredScopes, extraForbidden); err != nil {
 		return err
@@ -93,24 +108,47 @@ func (ts *TokenStore) Save(st *StoredToken, requiredScopes []string, extraForbid
 	if err := os.MkdirAll(ts.dir, 0o700); err != nil {
 		return fmt.Errorf("create token dir: %w", err)
 	}
-	st.UpdatedAt = time.Now().UTC()
-	data, err := json.MarshalIndent(st, "", "  ")
+	copyTok := *st
+	copyTok.UpdatedAt = time.Now().UTC()
+	data, err := json.MarshalIndent(&copyTok, "", "  ")
 	if err != nil {
 		return err
 	}
 	dst := ts.tokenPath(st.Account, st.Service)
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(ts.dir, fmt.Sprintf(".%s.%s.*.tmp", st.Account, st.Service))
+	if err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
-		_ = os.Remove(tmp)
+	tmpPath := tmpFile.Name()
+	cleanupTmp := func() { _ = os.Remove(tmpPath) }
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		cleanupTmp()
 		return err
 	}
-	return os.Rename(tmp, dst)
+	if _, err := tmpFile.Write(append(data, '\n')); err != nil {
+		_ = tmpFile.Close()
+		cleanupTmp()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		cleanupTmp()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		cleanupTmp()
+		return err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		cleanupTmp()
+		return err
+	}
+	st.UpdatedAt = copyTok.UpdatedAt
+	return nil
 }
 
-// Load reads and re-validates a stored token, failing closed on forbidden scopes.
+// Load reads and re-validates a stored token, verifying account, service, and exact scopes.
 func (ts *TokenStore) Load(account, service string, requiredScopes []string, extraForbidden map[string]string) (*StoredToken, error) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
@@ -126,23 +164,31 @@ func (ts *TokenStore) Load(account, service string, requiredScopes []string, ext
 	if st.Token == nil || st.Token.AccessToken == "" {
 		return nil, fmt.Errorf("empty token for %s/%s", account, service)
 	}
+	if st.Account != account || st.Service != service {
+		return nil, fmt.Errorf("stored token identity mismatch: got %s/%s, want %s/%s", st.Account, st.Service, account, service)
+	}
 	if err := ValidateGrantedScopes(st.GrantedScopes, requiredScopes, extraForbidden); err != nil {
 		return nil, fmt.Errorf("stored token %s/%s rejected: %w", account, service, err)
 	}
 	return &st, nil
 }
 
-// TokenSource returns an auto-refreshing oauth2.TokenSource that persists refreshed tokens.
+// TokenSource returns an auto-refreshing oauth2.TokenSource that re-verifies
+// refreshed tokens against tokeninfo (scopes + audience) and persists before updating memory.
 func (ts *TokenStore) TokenSource(ctx context.Context, oauthCfg *oauth2.Config, account, service string, requiredScopes []string, extraForbidden map[string]string) (oauth2.TokenSource, error) {
 	st, err := ts.Load(account, service, requiredScopes, extraForbidden)
 	if err != nil {
 		return nil, err
+	}
+	if st.ClientID != "" && oauthCfg.ClientID != "" && st.ClientID != oauthCfg.ClientID {
+		return nil, fmt.Errorf("stored token %s/%s client_id mismatch", account, service)
 	}
 	base := oauthCfg.TokenSource(ctx, st.Token)
 	return &persistingTokenSource{
 		base:           base,
 		store:          ts,
 		stored:         st,
+		clientID:       oauthCfg.ClientID,
 		requiredScopes: requiredScopes,
 		extraForbidden: extraForbidden,
 	}, nil
@@ -153,6 +199,7 @@ type persistingTokenSource struct {
 	base           oauth2.TokenSource
 	store          *TokenStore
 	stored         *StoredToken
+	clientID       string
 	requiredScopes []string
 	extraForbidden map[string]string
 }
@@ -162,19 +209,33 @@ func (p *persistingTokenSource) Token() (*oauth2.Token, error) {
 	defer p.mu.Unlock()
 	tok, err := p.base.Token()
 	if err != nil {
-		return nil, err
+		return nil, errors.New("OAuth token refresh failed")
 	}
 	if tok.AccessToken != p.stored.Token.AccessToken {
-		p.stored.Token = tok
-		if err := p.store.Save(p.stored, p.requiredScopes, p.extraForbidden); err != nil {
+		vctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		granted, aud, err := verifyTokenInfo(vctx, tok.AccessToken)
+		if err != nil {
+			return nil, fmt.Errorf("verify refreshed token: %w", err)
+		}
+		if p.clientID != "" && aud != "" && aud != p.clientID {
+			return nil, errors.New("refreshed OAuth token audience mismatch")
+		}
+		candidate := *p.stored
+		candidate.Token = tok
+		candidate.GrantedScopes = granted
+		candidate.ClientID = p.clientID
+		// M8: Persist BEFORE updating in-memory state so failed saves retry cleanly.
+		if err := p.store.Save(&candidate, p.requiredScopes, p.extraForbidden); err != nil {
 			return nil, err
 		}
+		*p.stored = candidate
 	}
 	return tok, nil
 }
 
 // RunPKCEAuthFlow runs a local loopback OAuth2 PKCE flow and verifies granted scopes
-// against Google's tokeninfo endpoint before storing the token.
+// and client audience against Google's tokeninfo endpoint before storing the token.
 func RunPKCEAuthFlow(ctx context.Context, store *TokenStore, account, service, clientID, clientSecret string, scopes []string, extraForbidden map[string]string) (*StoredToken, error) {
 	if clientID == "" {
 		return nil, fmt.Errorf("missing client_id for %s/%s", account, service)
@@ -252,16 +313,20 @@ func RunPKCEAuthFlow(ctx context.Context, store *TokenStore, account, service, c
 
 	tok, err := oauthCfg.Exchange(ctx, code, oauth2.SetAuthURLParam("code_verifier", verifier))
 	if err != nil {
-		return nil, fmt.Errorf("exchange code: %w", err)
+		return nil, errors.New("OAuth code exchange failed")
 	}
 
-	granted, err := fetchGrantedScopes(ctx, tok.AccessToken)
+	granted, aud, err := verifyTokenInfo(ctx, tok.AccessToken)
 	if err != nil {
 		return nil, fmt.Errorf("verify granted scopes: %w", err)
+	}
+	if aud != "" && aud != clientID {
+		return nil, errors.New("OAuth token audience does not match configured client_id")
 	}
 	st := &StoredToken{
 		Token:         tok,
 		GrantedScopes: granted,
+		ClientID:      clientID,
 		Service:       service,
 		Account:       account,
 	}
@@ -271,12 +336,15 @@ func RunPKCEAuthFlow(ctx context.Context, store *TokenStore, account, service, c
 	return st, nil
 }
 
-func fetchGrantedScopes(ctx context.Context, accessToken string) ([]string, error) {
-	u := "https://oauth2.googleapis.com/tokeninfo?access_token=" + url.QueryEscape(accessToken)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+// verifyTokenInfo sends the access token in a POST form body (never in the URL, M1)
+// and returns sanitized errors that never contain the token or request URL.
+func verifyTokenInfo(ctx context.Context, accessToken string) (scopes []string, aud string, err error) {
+	form := url.Values{"access_token": {accessToken}}.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://oauth2.googleapis.com/tokeninfo", strings.NewReader(form))
 	if err != nil {
-		return nil, err
+		return nil, "", errors.New("build tokeninfo request failed")
 	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	client := &http.Client{
 		Timeout: 15 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -285,19 +353,20 @@ func fetchGrantedScopes(ctx context.Context, accessToken string) ([]string, erro
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, "", errors.New("tokeninfo network request failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("tokeninfo HTTP %d", resp.StatusCode)
+		return nil, "", fmt.Errorf("tokeninfo HTTP %d", resp.StatusCode)
 	}
 	var payload struct {
 		Scope string `json:"scope"`
+		Aud   string `json:"aud"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return nil, err
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&payload); err != nil {
+		return nil, "", errors.New("decode tokeninfo response failed")
 	}
-	return strings.Fields(payload.Scope), nil
+	return strings.Fields(payload.Scope), strings.TrimSpace(payload.Aud), nil
 }
 
 func generatePKCE() (verifier, challenge string, err error) {

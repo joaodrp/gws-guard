@@ -20,27 +20,28 @@ type Config struct {
 
 // AccountConfig defines per-account service toggles and policies.
 type AccountConfig struct {
-	Label    string         `toml:"label"`
-	Gmail    *GmailPolicy   `toml:"gmail"`
+	Label    string          `toml:"label"`
+	Gmail    *GmailPolicy    `toml:"gmail"`
 	Calendar *CalendarPolicy `toml:"calendar"`
 }
 
 // GmailPolicy controls read/draft/attachment/quarantine rules for one Gmail account.
 type GmailPolicy struct {
-	Enabled             bool     `toml:"enabled"`
-	Endpoint            string   `toml:"endpoint"`
-	ClientID            string   `toml:"client_id"`
-	ClientSecretEnv     string   `toml:"client_secret_env"`
-	AllowDrafts         bool     `toml:"allow_drafts"`
-	AllowAttachments    bool     `toml:"allow_attachments"`
-	MaxAttachmentBytes  int64    `toml:"max_attachment_bytes"`
-	ExcludeLabel        string   `toml:"exclude_label"`
-	BlockedSenders      []string `toml:"blocked_senders"`
-	BlockedDomains      []string `toml:"blocked_domains"`
-	AllowedDomains      []string `toml:"allowed_domains"`
-	MaxSearchResults    int      `toml:"max_search_results"`
-	SearchRatePerMinute float64  `toml:"search_rate_per_minute"`
-	DraftRatePerMinute  float64  `toml:"draft_rate_per_minute"`
+	Enabled               bool     `toml:"enabled"`
+	Endpoint              string   `toml:"endpoint"`
+	ClientID              string   `toml:"client_id"`
+	ClientSecretEnv       string   `toml:"client_secret_env"`
+	AllowDrafts           bool     `toml:"allow_drafts"`
+	AllowAttachments      bool     `toml:"allow_attachments"`
+	AllowImageAttachments bool     `toml:"allow_image_attachments"`
+	MaxAttachmentBytes    int64    `toml:"max_attachment_bytes"`
+	ExcludeLabel          string   `toml:"exclude_label"`
+	BlockedSenders        []string `toml:"blocked_senders"`
+	BlockedDomains        []string `toml:"blocked_domains"`
+	AllowedDomains        []string `toml:"allowed_domains"`
+	MaxSearchResults      int      `toml:"max_search_results"`
+	SearchRatePerMinute   float64  `toml:"search_rate_per_minute"`
+	DraftRatePerMinute    float64  `toml:"draft_rate_per_minute"`
 }
 
 // CalendarPolicy controls read/write rules for one Google Calendar account.

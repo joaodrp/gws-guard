@@ -25,8 +25,11 @@ func ServeUnixSocket(ctx context.Context, socketPath string, makeServer func(pee
 	if err := os.MkdirAll(filepath.Dir(socketPath), 0o750); err != nil {
 		return fmt.Errorf("create socket dir: %w", err)
 	}
-	// Remove stale socket if no live listener answers.
-	if _, err := os.Stat(socketPath); err == nil {
+	// M6: Verify path is actually a Unix socket before removing stale socket.
+	if info, err := os.Lstat(socketPath); err == nil {
+		if info.Mode()&os.ModeSocket == 0 {
+			return fmt.Errorf("refusing to remove non-socket path %s", socketPath)
+		}
 		probe, dialErr := net.Dial("unix", socketPath)
 		if dialErr == nil {
 			_ = probe.Close()
