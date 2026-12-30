@@ -22,17 +22,15 @@ const (
 )
 
 // RequiredScopes returns minimal OAuth scopes for a Calendar policy.
-// Calendar stays read-only by default because Google's Calendar MCP create_event
-// currently requires broader scopes that also allow deletion.
-func RequiredScopes(p *core.CalendarPolicy) []string {
-	if p != nil && p.AllowWrites {
-		return []string{ScopeCalendarReadonly, ScopeCalendarEventsOwned}
-	}
+// Calendar is strictly read-only because Google's Calendar MCP create_event
+// currently requires scopes that also permit event deletion.
+func RequiredScopes(_ *core.CalendarPolicy) []string {
 	return []string{ScopeCalendarReadonly}
 }
 
 type cachedAllowedCals struct {
 	ids       map[string]bool
+	primaryID string
 	list      []CalendarInfo
 	expiresAt time.Time
 }
@@ -94,19 +92,6 @@ func (g *Guard) RegisterTools(s *mcp.Server) {
 		Name:        "calendar_suggest_time",
 		Description: "Suggest free meeting times (disabled when calendar exclusions are configured).",
 	}, g.handleSuggestTime)
-
-	anyWrites := false
-	for _, p := range g.accounts {
-		if p.AllowWrites {
-			anyWrites = true
-		}
-	}
-	if anyWrites {
-		mcp.AddTool(s, &mcp.Tool{
-			Name:        "calendar_create_event",
-			Description: "Create a personal calendar hold/reminder (no external attendees, notificationLevel=NONE, no deletions).",
-		}, g.handleCreateEvent)
-	}
 }
 
 // --- Input / Output types ---
@@ -221,11 +206,8 @@ func (g *Guard) handleListEvents(ctx context.Context, _ *mcp.CallToolRequest, in
 	if err != nil {
 		return nil, ListEventsOut{}, err
 	}
-	calID := in.CalendarID
-	if calID == "" {
-		calID = "primary"
-	}
-	if err := g.ensureCalendarPermitted(ctx, in.Account, pol, calID); err != nil {
+	calID, err := g.resolveAndCheckCalendar(ctx, in.Account, pol, in.CalendarID)
+	if err != nil {
 		g.audit.Log(core.AuditEvent{Service: "calendar", Account: in.Account, Tool: "calendar_list_events", Outcome: "blocked", Reason: "excluded_calendar"})
 		return nil, ListEventsOut{}, errors.New(errNotFound)
 	}
@@ -267,11 +249,8 @@ func (g *Guard) handleGetEvent(ctx context.Context, _ *mcp.CallToolRequest, in G
 	if err != nil {
 		return nil, SanitizedEvent{}, err
 	}
-	calID := in.CalendarID
-	if calID == "" {
-		calID = "primary"
-	}
-	if err := g.ensureCalendarPermitted(ctx, in.Account, pol, calID); err != nil {
+	calID, err := g.resolveAndCheckCalendar(ctx, in.Account, pol, in.CalendarID)
+	if err != nil {
 		return nil, SanitizedEvent{}, errors.New(errNotFound)
 	}
 	raw, err := g.upstream.CallTool(ctx, in.Account, "get_event", map[string]any{
@@ -322,48 +301,8 @@ func (g *Guard) handleSuggestTime(ctx context.Context, _ *mcp.CallToolRequest, i
 	return nil, SuggestTimeOut{TimeSlots: slots}, nil
 }
 
-func (g *Guard) handleCreateEvent(ctx context.Context, _ *mcp.CallToolRequest, in CreateEventIn) (*mcp.CallToolResult, CreateEventOut, error) {
-	pol, err := g.policyFor(in.Account)
-	if err != nil {
-		return nil, CreateEventOut{}, err
-	}
-	if !pol.AllowWrites {
-		return nil, CreateEventOut{}, errors.New("calendar writes are disabled for this account")
-	}
-	calID := in.CalendarID
-	if calID == "" {
-		calID = "primary"
-	}
-	if err := g.ensureCalendarPermitted(ctx, in.Account, pol, calID); err != nil {
-		return nil, CreateEventOut{}, errors.New(errNotFound)
-	}
-	summary := strings.TrimSpace(core.StripInvisibleUnicode(in.Summary))
-	if summary == "" || in.Start == "" || in.End == "" {
-		return nil, CreateEventOut{}, errors.New("summary, start, and end are required")
-	}
-	// Official calendarmcp create_event contract: startTime, endTime, notificationLevel=NONE, no attendees.
-	args := map[string]any{
-		"calendarId":        calID,
-		"summary":           summary,
-		"description":       strings.TrimSpace(core.StripInvisibleUnicode(in.Description)),
-		"startTime":         in.Start,
-		"endTime":           in.End,
-		"notificationLevel": "NONE",
-	}
-	res, err := g.upstream.CallTool(ctx, in.Account, "create_event", args)
-	if err != nil {
-		g.audit.Log(core.AuditEvent{Service: "calendar", Account: in.Account, Tool: "calendar_create_event", Outcome: "error"})
-		return nil, CreateEventOut{}, errors.New("upstream create_event failed")
-	}
-	id := strField(res, "id", "eventId")
-	if id == "" {
-		return nil, CreateEventOut{}, errors.New("upstream did not return an event ID")
-	}
-	g.audit.Log(core.AuditEvent{Service: "calendar", Account: in.Account, Tool: "calendar_create_event", Outcome: "ok"})
-	return nil, CreateEventOut{
-		EventID: id,
-		Notice:  "Personal event created with no external attendees and notificationLevel=NONE.",
-	}, nil
+func (g *Guard) handleCreateEvent(_ context.Context, _ *mcp.CallToolRequest, _ CreateEventIn) (*mcp.CallToolResult, CreateEventOut, error) {
+	return nil, CreateEventOut{}, errors.New("calendar writes are disabled: Google Calendar MCP create_event requires scopes that permit deletion")
 }
 
 // --- Helpers ---
@@ -388,6 +327,7 @@ func (g *Guard) resolveAllowedCalendars(ctx context.Context, account string, pol
 	g.mu.Unlock()
 
 	ids := make(map[string]bool)
+	primaryID := ""
 	list := make([]CalendarInfo, 0)
 	pageToken := ""
 	for page := 0; page < 10; page++ {
@@ -413,6 +353,9 @@ func (g *Guard) resolveAllowedCalendars(ctx context.Context, account string, pol
 			if id == "" || isExcludedCalendar(id, summary, pol.ExcludeCalendars) {
 				continue
 			}
+			if isPrimary, _ := m["primary"].(bool); isPrimary || id == "primary" {
+				primaryID = id
+			}
 			ids[id] = true
 			list = append(list, CalendarInfo{
 				ID:       id,
@@ -426,25 +369,31 @@ func (g *Guard) resolveAllowedCalendars(ctx context.Context, account string, pol
 		}
 		pageToken = next
 	}
-	entry := cachedAllowedCals{ids: ids, list: list, expiresAt: now.Add(calCacheTTL)}
+	entry := cachedAllowedCals{ids: ids, primaryID: primaryID, list: list, expiresAt: now.Add(calCacheTTL)}
 	g.mu.Lock()
 	g.allowed[account] = entry
 	g.mu.Unlock()
 	return entry, nil
 }
 
-func (g *Guard) ensureCalendarPermitted(ctx context.Context, account string, pol *core.CalendarPolicy, calID string) error {
+func (g *Guard) resolveAndCheckCalendar(ctx context.Context, account string, pol *core.CalendarPolicy, calID string) (string, error) {
+	if calID == "" {
+		calID = "primary"
+	}
 	if isExcludedCalendar(calID, calID, pol.ExcludeCalendars) {
-		return errors.New(errNotFound)
+		return "", errors.New(errNotFound)
 	}
 	cals, err := g.resolveAllowedCalendars(ctx, account, pol)
 	if err != nil {
-		return errors.New(errNotFound)
+		return "", errors.New(errNotFound)
+	}
+	if calID == "primary" && cals.primaryID != "" {
+		calID = cals.primaryID
 	}
 	if !cals.ids[calID] {
-		return errors.New(errNotFound)
+		return "", errors.New(errNotFound)
 	}
-	return nil
+	return calID, nil
 }
 
 func isExcludedCalendar(id, summary string, excluded []string) bool {

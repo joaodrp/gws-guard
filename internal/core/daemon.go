@@ -44,9 +44,10 @@ func ServeUnixSocket(ctx context.Context, socketPath string, makeServer func(pee
 	if err != nil {
 		return fmt.Errorf("listen unix %s: %w", socketPath, err)
 	}
+	// Go's net.UnixListener unlinks its socket on Close() (SetUnlinkOnClose defaults to true).
+	// Do not call os.Remove(socketPath) after wg.Wait(), which could delete a replacement daemon's socket.
 	defer func() {
 		_ = ln.Close()
-		_ = os.Remove(socketPath)
 	}()
 	if err := os.Chmod(socketPath, 0o660); err != nil {
 		return fmt.Errorf("chmod socket %s: %w", socketPath, err)

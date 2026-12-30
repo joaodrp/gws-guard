@@ -180,8 +180,8 @@ func (ts *TokenStore) TokenSource(ctx context.Context, oauthCfg *oauth2.Config, 
 	if err != nil {
 		return nil, err
 	}
-	if st.ClientID != "" && oauthCfg.ClientID != "" && st.ClientID != oauthCfg.ClientID {
-		return nil, fmt.Errorf("stored token %s/%s client_id mismatch", account, service)
+	if oauthCfg.ClientID == "" || st.ClientID == "" || st.ClientID != oauthCfg.ClientID {
+		return nil, fmt.Errorf("stored token %s/%s client_id missing or mismatch (re-run gws-guard auth)", account, service)
 	}
 	base := oauthCfg.TokenSource(ctx, st.Token)
 	return &persistingTokenSource{
@@ -218,8 +218,8 @@ func (p *persistingTokenSource) Token() (*oauth2.Token, error) {
 		if err != nil {
 			return nil, fmt.Errorf("verify refreshed token: %w", err)
 		}
-		if p.clientID != "" && aud != "" && aud != p.clientID {
-			return nil, errors.New("refreshed OAuth token audience mismatch")
+		if p.clientID == "" || aud == "" || aud != p.clientID {
+			return nil, errors.New("refreshed OAuth token audience missing or mismatch")
 		}
 		candidate := *p.stored
 		candidate.Token = tok
@@ -320,8 +320,8 @@ func RunPKCEAuthFlow(ctx context.Context, store *TokenStore, account, service, c
 	if err != nil {
 		return nil, fmt.Errorf("verify granted scopes: %w", err)
 	}
-	if aud != "" && aud != clientID {
-		return nil, errors.New("OAuth token audience does not match configured client_id")
+	if aud == "" || aud != clientID {
+		return nil, errors.New("OAuth token audience missing or does not match configured client_id")
 	}
 	st := &StoredToken{
 		Token:         tok,

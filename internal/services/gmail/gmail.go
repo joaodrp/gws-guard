@@ -240,7 +240,10 @@ func (g *Guard) handleListLabels(ctx context.Context, _ *mcp.CallToolRequest, in
 	if err != nil {
 		return nil, ListLabelsOut{}, errors.New("upstream label list failed")
 	}
-	labels := parseLabels(raw)
+	labels, err := parseLabels(raw)
+	if err != nil {
+		return nil, ListLabelsOut{}, errors.New("malformed upstream label list")
+	}
 	out := make([]LabelInfo, 0, len(labels))
 	for _, l := range labels {
 		if strings.EqualFold(l.Name, pol.ExcludeLabel) {
@@ -299,7 +302,10 @@ func (g *Guard) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in Sea
 		if err != nil {
 			continue
 		}
-		msgs := extractThreadMessages(tRaw, pol.AllowImageAttachments)
+		msgs, err := extractThreadMessages(tRaw, pol.AllowImageAttachments)
+		if err != nil {
+			continue
+		}
 		// Inspect every message in the thread; pick the latest non-quarantined message.
 		var latestSafe *parsedMessage
 		threadHasQuarantined := false
@@ -376,7 +382,11 @@ func (g *Guard) handleGetThread(ctx context.Context, _ *mcp.CallToolRequest, in 
 	if err != nil {
 		return nil, SanitizedThread{}, errors.New(errNotFound)
 	}
-	msgs := extractThreadMessages(raw, pol.AllowImageAttachments)
+	msgs, err := extractThreadMessages(raw, pol.AllowImageAttachments)
+	if err != nil {
+		g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_get_thread", Outcome: "error", Reason: "malformed_upstream_thread"})
+		return nil, SanitizedThread{}, errors.New(errNotFound)
+	}
 	safe := make([]SanitizedMessage, 0, len(msgs))
 	blocked := 0
 	for _, pm := range msgs {
@@ -554,11 +564,15 @@ func (g *Guard) resolveExcludeLabelID(ctx context.Context, account string, pol *
 	if err != nil {
 		return "", err
 	}
-	if _, hasLabels := raw["labels"]; !hasLabels {
-		return "", errors.New("malformed list_labels response")
+	labels, err := parseLabels(raw)
+	if err != nil {
+		return "", err
 	}
-	for _, l := range parseLabels(raw) {
+	for _, l := range labels {
 		if strings.EqualFold(l.Name, pol.ExcludeLabel) {
+			if l.ID == "" {
+				return "", errors.New("malformed exclude label: missing id")
+			}
 			g.labelMu.Lock()
 			g.excludeLabelID[account] = cachedLabel{id: l.ID, expiresAt: now.Add(labelCacheTTL)}
 			g.labelMu.Unlock()
@@ -625,20 +639,27 @@ func strField(m map[string]any, keys ...string) string {
 	return ""
 }
 
-func parseLabels(raw map[string]any) []LabelInfo {
-	arr, _ := raw["labels"].([]any)
+func parseLabels(raw map[string]any) ([]LabelInfo, error) {
+	v, has := raw["labels"]
+	if !has {
+		return nil, errors.New("malformed list_labels response: missing labels")
+	}
+	arr, ok := v.([]any)
+	if !ok {
+		return nil, errors.New("malformed list_labels response: labels is not a list")
+	}
 	out := make([]LabelInfo, 0, len(arr))
 	for _, item := range arr {
 		m, ok := item.(map[string]any)
 		if !ok {
-			continue
+			return nil, errors.New("malformed list_labels response: label entry is not an object")
 		}
 		out = append(out, LabelInfo{
 			ID:   strField(m, "id", "labelId"),
 			Name: strField(m, "name"),
 		})
 	}
-	return out
+	return out, nil
 }
 
 func extractThreadIDs(raw map[string]any) []string {
@@ -656,17 +677,28 @@ func extractThreadIDs(raw map[string]any) []string {
 	return out
 }
 
-func extractThreadMessages(raw map[string]any, allowImages bool) []parsedMessage {
-	arr, _ := raw["messages"].([]any)
+func extractThreadMessages(raw map[string]any, allowImages bool) ([]parsedMessage, error) {
+	v, has := raw["messages"]
+	if !has {
+		return nil, errors.New("malformed thread response: missing messages")
+	}
+	arr, ok := v.([]any)
+	if !ok {
+		return nil, errors.New("malformed thread response: messages is not a list")
+	}
 	out := make([]parsedMessage, 0, len(arr))
 	for _, item := range arr {
-		if m, ok := item.(map[string]any); ok {
-			if pm, valid := parseMessageMap(m, allowImages); valid {
-				out = append(out, pm)
-			}
+		m, ok := item.(map[string]any)
+		if !ok {
+			return nil, errors.New("malformed thread response: message entry is not an object")
 		}
+		pm, valid := parseMessageMap(m, allowImages)
+		if !valid {
+			return nil, errors.New("malformed thread response: invalid message payload")
+		}
+		out = append(out, pm)
 	}
-	return out
+	return out, nil
 }
 
 func parseMessageMap(m map[string]any, allowImages bool) (parsedMessage, bool) {
@@ -697,11 +729,17 @@ func parseMessageMap(m map[string]any, allowImages bool) (parsedMessage, bool) {
 		PlainBody: strField(m, "plaintextBody", "textBody", "plainBody", "body", "text"),
 		HTMLBody:  strField(m, "htmlBody", "html"),
 	}
-	if lids, ok := m["labelIds"].([]any); ok {
+	if rawLids, hasLids := m["labelIds"]; hasLids && rawLids != nil {
+		lids, ok := rawLids.([]any)
+		if !ok {
+			return parsedMessage{}, false
+		}
 		for _, v := range lids {
-			if s, ok := v.(string); ok {
-				pm.LabelIDs = append(pm.LabelIDs, s)
+			s, ok := v.(string)
+			if !ok {
+				return parsedMessage{}, false
 			}
+			pm.LabelIDs = append(pm.LabelIDs, s)
 		}
 	}
 	if atts, ok := m["attachments"].([]any); ok {

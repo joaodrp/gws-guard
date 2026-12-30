@@ -32,7 +32,10 @@ func TestClassifyAdversarialENPT(t *testing.T) {
 		msg  MessageInput
 	}{
 		{"EN OTP", MessageInput{From: "noreply@service.com", Subject: "Your verification code", PlainBody: "Use code 482910 to sign in."}},
+		{"EN OTP is", MessageInput{From: "noreply@service.com", Subject: "Account notice", PlainBody: "Your OTP is 482910."}},
+		{"EN code is", MessageInput{From: "noreply@service.com", Subject: "Account notice", PlainBody: "Your code is 482910."}},
 		{"PT OTP", MessageInput{From: "noreply@app.pt", Subject: "Código de verificação", PlainBody: "O seu código de verificação é 918273."}},
+		{"PT code is", MessageInput{From: "noreply@app.pt", Subject: "Aviso", PlainBody: "O seu código é 918273."}},
 		{"EN password reset", MessageInput{From: "help@saas.io", Subject: "Reset your password", PlainBody: "Click below to reset your password."}},
 		{"PT password reset", MessageInput{From: "suporte@loja.pt", Subject: "Redefinir a sua palavra-passe", PlainBody: "Clique para redefinir a palavra-passe."}},
 		{"Magic link HTML", MessageInput{From: "login@notion.so", Subject: "Sign in", HTMLBody: `<a href="https://notion.so/magic-link?token=test_fixture_000">Sign in</a>`}},
@@ -262,5 +265,44 @@ func TestGuardEndToEndOfficialMCPSchema(t *testing.T) {
 	}
 	if _, _, err := guard.handleCreateDraft(ctx, nil, CreateDraftIn{Account: "personal", Subject: "Your verification code", Body: "Hello"}); err == nil {
 		t.Fatal("M5: expected draft with auth/OTP subject to be refused")
+	}
+}
+
+func TestFailClosedMalformedPolicyMetadataAndBinaryAttachment(t *testing.T) {
+	cfg := &core.Config{
+		Accounts: map[string]*core.AccountConfig{
+			"personal": {Gmail: testPolicy()},
+		},
+	}
+	ctx := context.Background()
+
+	// Malformed labelIds (non-slice) must fail closed instead of bypassing No-LLM/DRAFT checks.
+	upBadLabels := &mockGmailUpstream{
+		labels: []any{map[string]any{"id": "Label_99", "name": "No-LLM"}},
+		messages: map[string]map[string]any{
+			"m_bad_lids": {
+				"id": "m_bad_lids", "threadId": "t1", "from": "alice@work.com",
+				"subject": "Hi", "plaintextBody": "Hello",
+				"labelIds": "INBOX", // malformed: string instead of []any
+			},
+		},
+		threads: map[string]map[string]any{
+			"t_bad_member": {
+				"messages": []any{"not-an-object"},
+			},
+		},
+	}
+	g := NewGuard(cfg, upBadLabels, upBadLabels, nil, core.NewRateLimiter())
+	if _, _, err := g.handleGetMessage(ctx, nil, GetMessageIn{Account: "personal", MessageID: "m_bad_lids"}); err == nil {
+		t.Fatal("expected malformed labelIds to fail closed")
+	}
+	if _, _, err := g.handleGetThread(ctx, nil, GetThreadIn{Account: "personal", ThreadID: "t_bad_member"}); err == nil {
+		t.Fatal("expected malformed thread message member to fail closed")
+	}
+
+	// Binary content disguised as .txt attachment must be rejected.
+	_, _, err := ProcessAttachment(ctx, "fake.txt", "application/octet-stream", []byte{0x7f, 'E', 'L', 'F', 0x00, 0x01, 0x02}, false)
+	if err == nil {
+		t.Fatal("expected binary payload disguised as .txt to be rejected")
 	}
 }

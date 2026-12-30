@@ -57,8 +57,8 @@ var (
 	otpPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\b(one[- ]time (passcode|password|code|pin)|verification code|security code|login code|sign[- ]?in code|auth(entication)? code|2fa code|mfa code|two[- ]factor|confirmation code|passcode)\b`),
 		regexp.MustCompile(`(?i)\b(c[oó]digo de verifica[cç][aã]o|c[oó]digo de seguran[cç]a|c[oó]digo [uú]nico|c[oó]digo de acesso|c[oó]digo de in[ií]cio de sess[aã]o|autentica[cç][aã]o de dois fatores|palavra[- ]passe [uú]nica)\b`),
-		regexp.MustCompile(`(?i)\b(your|enter|use)\s+(the\s+)?(code|pin|otp)\s*[:#]?\s*[A-Z0-9-]{4,10}\b`),
-		regexp.MustCompile(`(?i)\b(o seu|insira|utilize)\s+(o\s+)?c[oó]digo\s*[:#]?\s*[A-Z0-9-]{4,10}\b`),
+		regexp.MustCompile(`(?i)\b(your|enter|use)\s+(the\s+)?(code|pin|otp)(\s+is)?\s*[:#]?\s*[A-Z0-9-]{4,10}\b`),
+		regexp.MustCompile(`(?i)\b(o seu|insira|utilize)\s+(o\s+)?c[oó]digo(\s+[eé])?\s*[:#]?\s*[A-Z0-9-]{4,10}\b`),
 	}
 
 	// EN + PT password reset / account recovery / backup codes patterns

@@ -20,7 +20,7 @@ func (m *mockCalUpstream) CallTool(_ context.Context, _, tool string, args map[s
 	case "list_calendars":
 		return map[string]any{
 			"calendars": []any{
-				map[string]any{"id": "primary", "summary": "Work"},
+				map[string]any{"id": "user@example.com", "summary": "Work", "primary": true},
 				map[string]any{"id": "opaque_priv_id_123", "summary": "Private"},
 			},
 		}, nil
@@ -60,8 +60,8 @@ func TestCalendarGuardSecurityAndOfficialSchema(t *testing.T) {
 
 	// 1. Excluded calendar hidden from list_calendars.
 	_, cals, err := g.handleListCalendars(ctx, nil, AccountIn{Account: "personal"})
-	if err != nil || len(cals.Calendars) != 1 || cals.Calendars[0].ID != "primary" {
-		t.Fatalf("expected only primary calendar, got %+v err=%v", cals, err)
+	if err != nil || len(cals.Calendars) != 1 || cals.Calendars[0].ID != "user@example.com" {
+		t.Fatalf("expected only primary calendar (user@example.com), got %+v err=%v", cals, err)
 	}
 
 	// H5: Passing the opaque ID of a calendar excluded by name MUST be refused!
@@ -91,5 +91,20 @@ func TestCalendarGuardSecurityAndOfficialSchema(t *testing.T) {
 		TimeMin: "2026-12-31T00:00:00Z", TimeMax: "2027-01-01T00:00:00Z", DurationMinutes: 30,
 	}); err == nil {
 		t.Fatal("H5: expected suggest_time to be refused when exclude_calendars is configured")
+	}
+
+	// Unsupported calendar writes must be rejected even if AllowWrites is set.
+	writeCfg := &core.Config{
+		Accounts: map[string]*core.AccountConfig{
+			"personal": {
+				Calendar: &core.CalendarPolicy{Enabled: true, AllowWrites: true, MaxEvents: 25},
+			},
+		},
+	}
+	wg := NewGuard(writeCfg, up, nil, core.NewRateLimiter())
+	if _, _, err := wg.handleCreateEvent(ctx, nil, CreateEventIn{
+		Account: "personal", Summary: "Test", Start: "2026-12-31T10:00:00Z", End: "2026-12-31T11:00:00Z",
+	}); err == nil {
+		t.Fatal("expected calendar create_event to be explicitly disabled until non-deleting scope exists")
 	}
 }

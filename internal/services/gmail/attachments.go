@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/joaodrp/gws-guard/internal/core"
 )
@@ -73,10 +74,30 @@ func IsAllowedAttachment(filename, mimeType string, allowImages bool) (string, b
 		return "", false
 	}
 	mt := strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0]))
-	if strings.Contains(mt, "html") || strings.Contains(mt, "javascript") || strings.Contains(mt, "x-sh") || strings.Contains(mt, "executable") || strings.Contains(mt, "svg") {
+	if mt != "" && !isCompatibleMIME(kind, mt) {
 		return "", false
 	}
 	return kind, true
+}
+
+func isCompatibleMIME(kind, mt string) bool {
+	if strings.Contains(mt, "html") || strings.Contains(mt, "javascript") || strings.Contains(mt, "x-sh") || strings.Contains(mt, "executable") || strings.Contains(mt, "svg") {
+		return false
+	}
+	switch kind {
+	case "text":
+		return strings.HasPrefix(mt, "text/") || mt == "application/json" || mt == "application/csv" || mt == "application/octet-stream"
+	case "pdf":
+		return mt == "application/pdf" || mt == "application/octet-stream"
+	case "docx":
+		return mt == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" || mt == "application/zip" || mt == "application/octet-stream"
+	case "xlsx":
+		return mt == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" || mt == "application/zip" || mt == "application/octet-stream"
+	case "image":
+		return mt == "image/png" || mt == "image/jpeg" || mt == "image/jpg"
+	default:
+		return false
+	}
 }
 
 // ProcessAttachment extracts and sanitizes attachment content in memory.
@@ -112,6 +133,9 @@ func ProcessAttachment(ctx context.Context, filename, mimeType string, raw []byt
 	var err error
 	switch kind {
 	case "text":
+		if bytes.IndexByte(raw, 0) >= 0 || !utf8.Valid(raw) {
+			return nil, QuarantineDecision{}, errors.New("text attachment contains binary or non-UTF-8 content")
+		}
 		extracted = string(raw)
 	case "pdf":
 		extracted, err = extractPDFText(ctx, raw)
@@ -186,13 +210,15 @@ func extractPDFText(ctx context.Context, raw []byte) (string, error) {
 		return "", err
 	}
 	// M4: Cap stdout read to prevent memory blowup on adversarial PDFs.
-	data, readErr := io.ReadAll(io.LimitReader(stdout, maxExtractedTextChars*2))
+	const pdfCap = maxExtractedTextChars * 2
+	data, readErr := io.ReadAll(io.LimitReader(stdout, pdfCap))
 	_ = stdout.Close()
 	waitErr := cmd.Wait()
 	if readErr != nil {
 		return "", readErr
 	}
-	if waitErr != nil && len(data) == 0 {
+	// Only tolerate exit error when we hit the output cap and closed the pipe early.
+	if waitErr != nil && len(data) < pdfCap {
 		return "", fmt.Errorf("pdftotext failed: %w", waitErr)
 	}
 	return string(data), nil

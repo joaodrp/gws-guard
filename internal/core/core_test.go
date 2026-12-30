@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/oauth2"
 )
 
 func TestValidateGrantedScopesExactAllowlist(t *testing.T) {
@@ -150,5 +152,24 @@ func TestSanitizeAndHTMLToPlainText(t *testing.T) {
 	}
 	if !strings.Contains(clean, "Hello João") {
 		t.Errorf("expected legitimate text preserved, got: %q", clean)
+	}
+}
+
+func TestTokenSourceRejectsMissingClientID(t *testing.T) {
+	store := NewTokenStore(t.TempDir())
+	req := []string{"https://www.googleapis.com/auth/calendar.readonly"}
+	st := &StoredToken{
+		Token:         &oauth2.Token{AccessToken: "tok", RefreshToken: "ref"},
+		GrantedScopes: req,
+		ClientID:      "", // legacy/unbound token
+		Account:       "personal",
+		Service:       "calendar",
+	}
+	if err := store.Save(st, req, nil); err != nil {
+		t.Fatal(err)
+	}
+	_, err := store.TokenSource(context.Background(), &oauth2.Config{ClientID: "client-123"}, "personal", "calendar", req, nil)
+	if err == nil {
+		t.Fatal("expected stored token with missing client_id to be rejected")
 	}
 }
