@@ -31,9 +31,13 @@ gws-guard doctor
 # Direct stdio mode (Claude Desktop / OpenCode / Pi)
 gws-guard serve
 
-# Hardened UDS daemon + thin container/host adapter
+# Hardened UDS daemon + thin container/host MCP adapter
 gws-guard daemon --socket /run/gws-guard/gws-guard.sock
 gws-guard connect --socket /run/gws-guard/gws-guard.sock
+
+# Zero-schema-bloat CLI mode (talks over the same UDS daemon; see skills/gws-guard/SKILL.md)
+gws-guard gmail search --account personal --query "from:acme invoice"
+gws-guard calendar events --account personal --from 2026-12-30T00:00:00Z --to 2027-01-06T00:00:00Z
 ```
 
 ## Extending to New Google Services

@@ -40,6 +40,10 @@ func main() {
 		err = cmdDaemon(ctx, args)
 	case "connect":
 		err = cmdConnect(ctx, args)
+	case "gmail":
+		err = cmdGmail(ctx, args)
+	case "calendar", "cal":
+		err = cmdCalendar(ctx, args)
 	case "auth":
 		err = cmdAuth(ctx, args)
 	case "doctor":
@@ -64,11 +68,13 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `gws-guard %s — guarded Google Workspace MCP proxy
 
 Usage:
-  gws-guard serve   [--config PATH]                     Run MCP server over stdio
-  gws-guard daemon  [--config PATH] [--socket PATH]     Run hardened UDS daemon
-  gws-guard connect [--socket PATH] [--config PATH]     Thin stdio bridge to UDS daemon
-  gws-guard auth    --account NAME --service gmail|calendar [--config PATH]
-  gws-guard doctor  [--config PATH]                     Verify config and stored OAuth scopes
+  gws-guard serve    [--config PATH]                     Run MCP server over stdio
+  gws-guard daemon   [--config PATH] [--socket PATH]     Run hardened UDS daemon
+  gws-guard connect  [--socket PATH] [--config PATH]     Thin stdio bridge to UDS daemon
+  gws-guard gmail    <accounts|labels|search|get|thread|attachment|draft> [flags]
+  gws-guard calendar <accounts|list|events|get> [flags]
+  gws-guard auth     --account NAME --service gmail|calendar [--config PATH]
+  gws-guard doctor   [--config PATH]                     Verify config and stored OAuth scopes
   gws-guard version
 `, version)
 }
