@@ -1,0 +1,6 @@
+/gws-guard
+/dist/
+*.sock
+*.jsonl
+config.toml
+tokens/

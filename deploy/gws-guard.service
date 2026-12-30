@@ -1,0 +1,32 @@
+[Unit]
+Description=gws-guard hardened Google Workspace MCP daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gws-guard
+Group=gws-guard
+RuntimeDirectory=gws-guard
+RuntimeDirectoryMode=0750
+StateDirectory=gws-guard
+StateDirectoryMode=0700
+ConfigurationDirectory=gws-guard
+ConfigurationDirectoryMode=0700
+EnvironmentFile=-/etc/gws-guard/secrets.env
+ExecStart=/usr/local/bin/gws-guard daemon --config /etc/gws-guard/config.toml --socket /run/gws-guard/gws-guard.sock
+Restart=on-failure
+RestartSec=3
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target
