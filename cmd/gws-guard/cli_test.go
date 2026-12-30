@@ -1,33 +1,71 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/joaodrp/gws-guard/internal/core"
+	"github.com/joaodrp/gws-guard/internal/services/calendar"
 	"github.com/joaodrp/gws-guard/internal/services/gmail"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type stubUpstream struct{}
 
-func (stubUpstream) CallTool(_ context.Context, _, _ string, _ map[string]any) (map[string]any, error) {
-	return map[string]any{"labels": []any{map[string]any{"id": "INBOX", "name": "INBOX"}}}, nil
+func (stubUpstream) CallTool(_ context.Context, _, tool string, _ map[string]any) (map[string]any, error) {
+	switch tool {
+	case "list_labels":
+		return map[string]any{"labels": []any{map[string]any{"id": "INBOX", "name": "INBOX"}}}, nil
+	case "search_threads":
+		return map[string]any{"threads": []any{map[string]any{"id": "t1"}}}, nil
+	case "get_thread":
+		return map[string]any{"messages": []any{
+			map[string]any{"id": "m1", "threadId": "t1", "from": "alice@work.com", "subject": "Invoice", "plaintextBody": "Paid", "labelIds": []any{"INBOX"}},
+		}}, nil
+	case "get_message":
+		return map[string]any{"id": "m1", "threadId": "t1", "from": "alice@work.com", "subject": "Invoice", "plaintextBody": "Paid", "labelIds": []any{"INBOX"}}, nil
+	case "list_calendars":
+		return map[string]any{"calendars": []any{
+			map[string]any{"id": "user@example.com", "summary": "Work", "primary": true, "timeZone": "Europe/Lisbon"},
+		}}, nil
+	case "list_events":
+		return map[string]any{"events": []any{
+			map[string]any{"id": "ev1", "summary": "Standup", "start": "2026-12-31T09:00:00Z", "end": "2026-12-31T09:30:00Z"},
+		}}, nil
+	}
+	return map[string]any{}, nil
 }
 
-func TestDaemonCLIRoundTrip(t *testing.T) {
+func runCLI(t *testing.T, stdin string, args ...string) (string, string, error) {
+	t.Helper()
+	opts := &globalOpts{}
+	root := newRootCmd(opts)
+	var out, errBuf bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(&errBuf)
+	root.SetIn(strings.NewReader(stdin))
+	root.SetArgs(args)
+	err := root.ExecuteContext(context.Background())
+	return out.String(), errBuf.String(), err
+}
+
+func TestDaemonCLICommandsAndStyleContracts(t *testing.T) {
 	sock := filepath.Join(t.TempDir(), "test.sock")
 	cfg := &core.Config{
 		Accounts: map[string]*core.AccountConfig{
 			"personal": {
-				Gmail: &core.GmailPolicy{Enabled: true, ExcludeLabel: "No-LLM"},
+				Gmail:    &core.GmailPolicy{Enabled: true, AllowDrafts: true, ExcludeLabel: "No-LLM", MaxSearchResults: 20, SearchRatePerMinute: 60, DraftRatePerMinute: 60},
+				Calendar: &core.CalendarPolicy{Enabled: true, MaxEvents: 25},
 			},
 		},
 	}
-	guard := gmail.NewGuard(cfg, stubUpstream{}, nil, nil, core.NewRateLimiter())
+	gGuard := gmail.NewGuard(cfg, stubUpstream{}, nil, nil, core.NewRateLimiter())
+	cGuard := calendar.NewGuard(cfg, stubUpstream{}, nil, core.NewRateLimiter())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -35,25 +73,80 @@ func TestDaemonCLIRoundTrip(t *testing.T) {
 	go func() {
 		_ = core.ServeUnixSocket(ctx, sock, func(_ int) *mcp.Server {
 			s := mcp.NewServer(&mcp.Implementation{Name: "gws-guard", Version: version}, nil)
-			guard.RegisterTools(s)
+			gGuard.RegisterTools(s)
+			cGuard.RegisterTools(s)
 			return s
 		}, nil)
 	}()
 
 	// Wait briefly for listener to bind.
-	var out []byte
-	var err error
 	for range 20 {
-		out, err = callDaemonTool(ctx, sock, "gmail_list_accounts", map[string]any{})
-		if err == nil {
+		if _, err := callDaemonTool(ctx, sock, "gmail_list_accounts", map[string]any{}); err == nil {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	if err != nil {
-		t.Fatalf("callDaemonTool failed: %v", err)
+
+	// 1. Bare command prints help and exits 0 (#25).
+	stdout, _, err := runCLI(t, "")
+	if err != nil || !strings.Contains(stdout, "Usage:") {
+		t.Fatalf("bare command expected help + nil error, got err=%v out=%q", err, stdout)
 	}
-	if !strings.Contains(string(out), `"account": "personal"`) {
-		t.Fatalf("unexpected CLI output: %s", string(out))
+
+	// 2. version --json (#26, #30).
+	stdout, _, err = runCLI(t, "", "version", "--json")
+	if err != nil || !strings.Contains(stdout, `"version": "`+version+`"`) {
+		t.Fatalf("version --json failed: err=%v out=%q", err, stdout)
+	}
+
+	// 3. gmail accounts list (plain + --json).
+	stdout, _, err = runCLI(t, "", "gmail", "accounts", "list", "--socket", sock)
+	if err != nil || !strings.Contains(stdout, "personal\tdrafts=true") {
+		t.Fatalf("gmail accounts list plain failed: err=%v out=%q", err, stdout)
+	}
+	stdout, _, err = runCLI(t, "", "gmail", "accounts", "list", "--socket", sock, "--json")
+	if err != nil || !strings.Contains(stdout, `"account": "personal"`) {
+		t.Fatalf("gmail accounts list --json failed: err=%v out=%q", err, stdout)
+	}
+
+	// 4. gmail labels list auto-resolves sole account (#08).
+	stdout, _, err = runCLI(t, "", "gmail", "labels", "list", "--socket", sock)
+	if err != nil || !strings.Contains(stdout, "INBOX\tINBOX") {
+		t.Fatalf("gmail labels list failed: err=%v out=%q", err, stdout)
+	}
+
+	// 5. gmail messages search via --query-stdin (#15).
+	stdout, _, err = runCLI(t, "invoice\n", "gmail", "messages", "search", "--query-stdin", "--socket", sock)
+	if err != nil || !strings.Contains(stdout, "m1\t") || !strings.Contains(stdout, "Invoice") {
+		t.Fatalf("gmail messages search --query-stdin failed: err=%v out=%q", err, stdout)
+	}
+
+	// 6. gmail drafts create --body - --preview (#15, #18).
+	stdout, _, err = runCLI(t, "Hello from stdin\n", "gmail", "drafts", "create", "--subject", "Hi", "--body", "-", "--preview", "--json")
+	if err != nil || !strings.Contains(stdout, `"preview": true`) || !strings.Contains(stdout, "Hello from stdin") {
+		t.Fatalf("gmail drafts create --preview failed: err=%v out=%q", err, stdout)
+	}
+
+	// 7. calendar events list resolves primary -> user@example.com.
+	stdout, _, err = runCLI(t, "", "calendar", "events", "list", "--socket", sock)
+	if err != nil || !strings.Contains(stdout, "ev1\t") || !strings.Contains(stdout, "Standup") {
+		t.Fatalf("calendar events list failed: err=%v out=%q", err, stdout)
+	}
+
+	// 8. Unrepresentable flag on wrong subcommand fails with exit code 2 (#03, #44).
+	_, _, err = runCLI(t, "", "gmail", "accounts", "list", "--subject", "bad")
+	if err == nil {
+		t.Fatal("expected unknown flag --subject on accounts list to fail")
+	}
+	if ce := classifyError(err); ce.ExitCode != exitUsage {
+		t.Fatalf("expected exit code %d, got %d (%v)", exitUsage, ce.ExitCode, ce)
+	}
+
+	// 9. JSON error envelope on stderr (#46).
+	var errOut bytes.Buffer
+	writeCLIError(&errOut, classifyError(err), true)
+	var envelope map[string]map[string]any
+	if jerr := json.Unmarshal(errOut.Bytes(), &envelope); jerr != nil || envelope["error"]["code"] != "INVALID_USAGE" {
+		t.Fatalf("expected structured JSON error envelope, got %q (err=%v)", errOut.String(), jerr)
 	}
 }

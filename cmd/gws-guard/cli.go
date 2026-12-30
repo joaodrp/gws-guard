@@ -4,13 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
+	"strings"
 
 	"github.com/joaodrp/gws-guard/internal/core"
+	"github.com/joaodrp/gws-guard/internal/services/calendar"
+	"github.com/joaodrp/gws-guard/internal/services/gmail"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/spf13/cobra"
 )
 
 // callDaemonTool invokes an MCP tool on a running gws-guard UDS daemon and returns raw JSON.
@@ -18,7 +22,13 @@ func callDaemonTool(ctx context.Context, socketPath, tool string, args map[strin
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unix", socketPath)
 	if err != nil {
-		return nil, fmt.Errorf("connect to gws-guard daemon (%s): %w", socketPath, err)
+		return nil, &cliError{
+			Code:      "DAEMON_UNAVAILABLE",
+			ExitCode:  exitRuntime,
+			Message:   fmt.Sprintf("connect to gws-guard daemon (%s): %v", socketPath, err),
+			Run:       "gws-guard daemon",
+			Retryable: true,
+		}
 	}
 	defer conn.Close()
 
@@ -69,128 +79,729 @@ func resolveSocket(sockFlag, cfgFlag string) (string, error) {
 	return cfg.SocketPath, nil
 }
 
-func cmdGmail(ctx context.Context, args []string) error {
-	if len(args) < 1 {
-		return errors.New("usage: gws-guard gmail <accounts|labels|search|get|thread|attachment|draft> [flags]")
+// resolveAccount applies precedence: --account > GWS_GUARD_ACCOUNT > sole daemon account.
+func resolveAccount(ctx context.Context, opts *globalOpts, sock, listTool string) (string, error) {
+	if opts.account != "" {
+		return opts.account, nil
 	}
-	sub, rest := args[0], args[1:]
-	fs := flag.NewFlagSet("gmail "+sub, flag.ExitOnError)
-	sockFlag := fs.String("socket", "", "Daemon Unix domain socket path")
-	cfgFlag := fs.String("config", "", "Config path (used if --socket omitted)")
-	account := fs.String("account", "", "Account name (e.g. personal, business)")
-	query := fs.String("query", "", "Search query")
-	id := fs.String("id", "", "Message or thread ID")
-	attID := fs.String("attachment", "", "Attachment ID")
-	maxRes := fs.Int("max", 10, "Maximum results (1-20)")
-	subject := fs.String("subject", "", "Draft subject")
-	body := fs.String("body", "", "Draft plain-text body")
-	replyTo := fs.String("reply-to", "", "Optional message ID to reply to")
-	_ = fs.Parse(rest)
-
-	sock, err := resolveSocket(*sockFlag, *cfgFlag)
+	if env := os.Getenv("GWS_GUARD_ACCOUNT"); env != "" {
+		return env, nil
+	}
+	raw, err := callDaemonTool(ctx, sock, listTool, map[string]any{})
 	if err != nil {
-		return err
+		return "", err
 	}
-
-	var tool string
-	toolArgs := map[string]any{}
-	switch sub {
-	case "accounts":
-		tool = "gmail_list_accounts"
-	case "labels":
-		tool = "gmail_list_labels"
-		toolArgs["account"] = *account
-	case "search":
-		tool = "gmail_search"
-		toolArgs["account"] = *account
-		toolArgs["query"] = *query
-		toolArgs["max_results"] = *maxRes
-	case "get":
-		tool = "gmail_get_message"
-		toolArgs["account"] = *account
-		toolArgs["message_id"] = *id
-	case "thread":
-		tool = "gmail_get_thread"
-		toolArgs["account"] = *account
-		toolArgs["thread_id"] = *id
-	case "attachment":
-		tool = "gmail_get_attachment"
-		toolArgs["account"] = *account
-		toolArgs["message_id"] = *id
-		toolArgs["attachment_id"] = *attID
-	case "draft":
-		tool = "gmail_create_draft"
-		toolArgs["account"] = *account
-		toolArgs["subject"] = *subject
-		toolArgs["body"] = *body
-		if *replyTo != "" {
-			toolArgs["reply_to_message_id"] = *replyTo
-		}
-	default:
-		return fmt.Errorf("unknown gmail subcommand %q", sub)
+	var resp struct {
+		Accounts []struct {
+			Account string `json:"account"`
+		} `json:"accounts"`
 	}
-
-	out, err := callDaemonTool(ctx, sock, tool, toolArgs)
-	if err != nil {
-		return err
+	if err := json.Unmarshal(raw, &resp); err == nil && len(resp.Accounts) == 1 {
+		return resp.Accounts[0].Account, nil
 	}
-	fmt.Println(string(out))
-	return nil
+	return "", &cliError{
+		Code:     "INVALID_USAGE",
+		ExitCode: exitUsage,
+		Message:  "multiple or zero accounts configured; specify --account",
+		Run:      "gws-guard gmail accounts list",
+	}
 }
 
-func cmdCalendar(ctx context.Context, args []string) error {
-	if len(args) < 1 {
-		return errors.New("usage: gws-guard calendar <accounts|list|events|get> [flags]")
+func withTimeout(ctx context.Context, opts *globalOpts) (context.Context, context.CancelFunc) {
+	if opts.timeout > 0 {
+		return context.WithTimeout(ctx, opts.timeout)
 	}
-	sub, rest := args[0], args[1:]
-	fs := flag.NewFlagSet("calendar "+sub, flag.ExitOnError)
-	sockFlag := fs.String("socket", "", "Daemon Unix domain socket path")
-	cfgFlag := fs.String("config", "", "Config path (used if --socket omitted)")
-	account := fs.String("account", "", "Account name")
-	calID := fs.String("calendar", "primary", "Calendar ID")
-	id := fs.String("id", "", "Event ID")
-	from := fs.String("from", "", "RFC3339 start time")
-	to := fs.String("to", "", "RFC3339 end time")
-	maxRes := fs.Int("max", 20, "Maximum events")
-	_ = fs.Parse(rest)
+	return ctx, func() {}
+}
 
-	sock, err := resolveSocket(*sockFlag, *cfgFlag)
-	if err != nil {
-		return err
+func isStdoutTTY(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	info, err := f.Stat()
+	return err == nil && (info.Mode()&os.ModeCharDevice) != 0
+}
+
+func emitEmpty(w io.Writer, msg string) {
+	if isStdoutTTY(w) {
+		_, _ = fmt.Fprintln(w, msg)
+	}
+}
+
+func oneLine(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\t", " ")
+	return strings.TrimSpace(s)
+}
+
+// --- Gmail commands ---
+
+func newGmailCmd(opts *globalOpts) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "gmail",
+		Short: "Read Gmail, inspect safe attachments, and create drafts",
+		RunE:  func(c *cobra.Command, _ []string) error { return c.Help() },
+	}
+	cmd.AddCommand(
+		newGmailAccountsCmd(opts),
+		newGmailLabelsCmd(opts),
+		newGmailMessagesCmd(opts),
+		newGmailThreadsCmd(opts),
+		newGmailAttachmentsCmd(opts),
+		newGmailDraftsCmd(opts),
+	)
+	return cmd
+}
+
+func newGmailAccountsCmd(opts *globalOpts) *cobra.Command {
+	accounts := &cobra.Command{
+		Use:   "accounts",
+		Short: "Manage Gmail accounts",
+		RunE:  func(c *cobra.Command, _ []string) error { return c.Help() },
+	}
+	accounts.AddCommand(&cobra.Command{
+		Use:   "list",
+		Short: "List configured Gmail accounts and allowed capabilities",
+		Example: "  gws-guard gmail accounts list\n" +
+			"  gws-guard gmail accounts list --json",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			sock, err := resolveSocket(opts.socketPath, opts.configPath)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := withTimeout(cmd.Context(), opts)
+			defer cancel()
+			raw, err := callDaemonTool(ctx, sock, "gmail_list_accounts", map[string]any{})
+			if err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), string(raw))
+				return err
+			}
+			var out gmail.ListAccountsOut
+			if err := json.Unmarshal(raw, &out); err != nil {
+				return err
+			}
+			if len(out.Accounts) == 0 {
+				emitEmpty(cmd.OutOrStdout(), "No Gmail accounts configured.")
+				return nil
+			}
+			for _, a := range out.Accounts {
+				fmt.Fprintf(cmd.OutOrStdout(), "%s\tdrafts=%t\tattachments=%t\n", a.Account, a.AllowDrafts, a.AllowAttachments)
+			}
+			return nil
+		},
+	})
+	return accounts
+}
+
+func newGmailLabelsCmd(opts *globalOpts) *cobra.Command {
+	labels := &cobra.Command{
+		Use:   "labels",
+		Short: "Inspect Gmail labels",
+		RunE:  func(c *cobra.Command, _ []string) error { return c.Help() },
+	}
+	labels.AddCommand(&cobra.Command{
+		Use:   "list",
+		Short: "List Gmail labels for an account",
+		Example: "  gws-guard gmail labels list --account personal\n" +
+			"  gws-guard gmail labels list --json",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			sock, err := resolveSocket(opts.socketPath, opts.configPath)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := withTimeout(cmd.Context(), opts)
+			defer cancel()
+			acc, err := resolveAccount(ctx, opts, sock, "gmail_list_accounts")
+			if err != nil {
+				return err
+			}
+			raw, err := callDaemonTool(ctx, sock, "gmail_list_labels", map[string]any{"account": acc})
+			if err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), string(raw))
+				return err
+			}
+			var out gmail.ListLabelsOut
+			if err := json.Unmarshal(raw, &out); err != nil {
+				return err
+			}
+			if len(out.Labels) == 0 {
+				emitEmpty(cmd.OutOrStdout(), "No labels found.")
+				return nil
+			}
+			for _, l := range out.Labels {
+				fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\n", l.ID, oneLine(l.Name))
+			}
+			return nil
+		},
+	})
+	return labels
+}
+
+func newGmailMessagesCmd(opts *globalOpts) *cobra.Command {
+	msgs := &cobra.Command{
+		Use:     "messages",
+		Aliases: []string{"msg"},
+		Short:   "Search and read Gmail messages",
+		RunE:    func(c *cobra.Command, _ []string) error { return c.Help() },
 	}
 
-	var tool string
-	toolArgs := map[string]any{}
-	switch sub {
-	case "accounts":
-		tool = "calendar_list_accounts"
-	case "list":
-		tool = "calendar_list_calendars"
-		toolArgs["account"] = *account
-	case "events":
-		tool = "calendar_list_events"
-		toolArgs["account"] = *account
-		toolArgs["calendar_id"] = *calID
-		toolArgs["max_results"] = *maxRes
-		if *from != "" {
-			toolArgs["time_min"] = *from
+	var maxRes int
+	var queryStdin bool
+	searchCmd := &cobra.Command{
+		Use:   "search [query]",
+		Short: "Search Gmail live (quarantined and draft mail excluded)",
+		Example: "  gws-guard gmail messages search 'from:acme invoice' --max 10\n" +
+			"  gws-guard gmail messages search 'invoice' --account personal --json\n" +
+			"  printf 'from:acme invoice' | gws-guard gmail messages search --query-stdin",
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var q string
+			switch {
+			case queryStdin || (len(args) == 1 && args[0] == "-"):
+				b, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), 8*1024))
+				if err != nil {
+					return err
+				}
+				q = strings.TrimSpace(string(b))
+			case len(args) == 1:
+				q = strings.TrimSpace(args[0])
+			default:
+				return &cliError{
+					Code:     "INVALID_USAGE",
+					ExitCode: exitUsage,
+					Message:  "search query required as positional argument or via --query-stdin",
+					Run:      "gws-guard gmail messages search 'from:acme invoice'",
+				}
+			}
+			if q == "" {
+				return &cliError{Code: "INVALID_USAGE", ExitCode: exitUsage, Message: "search query cannot be empty"}
+			}
+			sock, err := resolveSocket(opts.socketPath, opts.configPath)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := withTimeout(cmd.Context(), opts)
+			defer cancel()
+			acc, err := resolveAccount(ctx, opts, sock, "gmail_list_accounts")
+			if err != nil {
+				return err
+			}
+			raw, err := callDaemonTool(ctx, sock, "gmail_search", map[string]any{
+				"account":     acc,
+				"query":       q,
+				"max_results": maxRes,
+			})
+			if err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), string(raw))
+				return err
+			}
+			var out gmail.SearchOut
+			if err := json.Unmarshal(raw, &out); err != nil {
+				return err
+			}
+			if len(out.Messages) == 0 {
+				emitEmpty(cmd.OutOrStdout(), "No matching messages.")
+				return nil
+			}
+			for _, m := range out.Messages {
+				fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\t%s\n", m.MessageID, oneLine(m.Date), oneLine(m.From), oneLine(m.Subject))
+			}
+			return nil
+		},
+	}
+	searchCmd.Flags().IntVar(&maxRes, "max", 10, "Maximum messages to return (1-20)")
+	searchCmd.Flags().BoolVar(&queryStdin, "query-stdin", false, "Read search query from stdin (avoids shell history/argv)")
+
+	getCmd := &cobra.Command{
+		Use:   "get <message-id>",
+		Short: "Read a single sanitized Gmail message",
+		Example: "  gws-guard gmail messages get 18f2a9c0e1b2\n" +
+			"  gws-guard gmail messages get 18f2a9c0e1b2 --account personal --json",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			sock, err := resolveSocket(opts.socketPath, opts.configPath)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := withTimeout(cmd.Context(), opts)
+			defer cancel()
+			acc, err := resolveAccount(ctx, opts, sock, "gmail_list_accounts")
+			if err != nil {
+				return err
+			}
+			raw, err := callDaemonTool(ctx, sock, "gmail_get_message", map[string]any{
+				"account":    acc,
+				"message_id": args[0],
+			})
+			if err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), string(raw))
+				return err
+			}
+			var m gmail.SanitizedMessage
+			if err := json.Unmarshal(raw, &m); err != nil {
+				return err
+			}
+			printMessagePlain(cmd.OutOrStdout(), m)
+			return nil
+		},
+	}
+
+	msgs.AddCommand(searchCmd, getCmd)
+	return msgs
+}
+
+func printMessagePlain(w io.Writer, m gmail.SanitizedMessage) {
+	fmt.Fprintf(w, "ID: %s\nThread: %s\nFrom: %s\n", m.MessageID, m.ThreadID, m.From)
+	if m.To != "" {
+		fmt.Fprintf(w, "To: %s\n", m.To)
+	}
+	fmt.Fprintf(w, "Date: %s\nSubject: %s\n\n%s\n", m.Date, m.Subject, m.Body)
+	if len(m.Attachments) > 0 {
+		fmt.Fprintln(w, "\nAttachments:")
+		for _, a := range m.Attachments {
+			fmt.Fprintf(w, "  %s\t%s\t%s\tallowed=%t\n", a.AttachmentID, oneLine(a.Filename), a.MimeType, a.Allowed)
 		}
-		if *to != "" {
-			toolArgs["time_max"] = *to
-		}
-	case "get":
-		tool = "calendar_get_event"
-		toolArgs["account"] = *account
-		toolArgs["calendar_id"] = *calID
-		toolArgs["event_id"] = *id
-	default:
-		return fmt.Errorf("unknown calendar subcommand %q", sub)
+	}
+}
+
+func newGmailThreadsCmd(opts *globalOpts) *cobra.Command {
+	threads := &cobra.Command{
+		Use:   "threads",
+		Short: "Read Gmail threads",
+		RunE:  func(c *cobra.Command, _ []string) error { return c.Help() },
+	}
+	threads.AddCommand(&cobra.Command{
+		Use:   "get <thread-id>",
+		Short: "Read a sanitized Gmail thread",
+		Example: "  gws-guard gmail threads get 18f2a9c0e1b2\n" +
+			"  gws-guard gmail threads get 18f2a9c0e1b2 --json",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			sock, err := resolveSocket(opts.socketPath, opts.configPath)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := withTimeout(cmd.Context(), opts)
+			defer cancel()
+			acc, err := resolveAccount(ctx, opts, sock, "gmail_list_accounts")
+			if err != nil {
+				return err
+			}
+			raw, err := callDaemonTool(ctx, sock, "gmail_get_thread", map[string]any{
+				"account":   acc,
+				"thread_id": args[0],
+			})
+			if err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), string(raw))
+				return err
+			}
+			var th gmail.SanitizedThread
+			if err := json.Unmarshal(raw, &th); err != nil {
+				return err
+			}
+			for i, m := range th.Messages {
+				if i > 0 {
+					fmt.Fprintln(cmd.OutOrStdout(), "---")
+				}
+				printMessagePlain(cmd.OutOrStdout(), m)
+			}
+			return nil
+		},
+	})
+	return threads
+}
+
+func newGmailAttachmentsCmd(opts *globalOpts) *cobra.Command {
+	atts := &cobra.Command{
+		Use:   "attachments",
+		Short: "Extract safe Gmail attachments",
+		RunE:  func(c *cobra.Command, _ []string) error { return c.Help() },
+	}
+	var attID string
+	getCmd := &cobra.Command{
+		Use:   "get <message-id>",
+		Short: "Fetch and extract a safe attachment from a message",
+		Example: "  gws-guard gmail attachments get <msg-id> --attachment <att-id>\n" +
+			"  gws-guard gmail attachments get <msg-id> --attachment <att-id> --json",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if attID == "" {
+				return &cliError{
+					Code:     "INVALID_USAGE",
+					ExitCode: exitUsage,
+					Message:  "--attachment is required",
+					Run:      "gws-guard gmail attachments get <message-id> --attachment <attachment-id>",
+				}
+			}
+			sock, err := resolveSocket(opts.socketPath, opts.configPath)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := withTimeout(cmd.Context(), opts)
+			defer cancel()
+			acc, err := resolveAccount(ctx, opts, sock, "gmail_list_accounts")
+			if err != nil {
+				return err
+			}
+			raw, err := callDaemonTool(ctx, sock, "gmail_get_attachment", map[string]any{
+				"account":       acc,
+				"message_id":    args[0],
+				"attachment_id": attID,
+			})
+			if err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), string(raw))
+				return err
+			}
+			var a gmail.AttachmentContent
+			if err := json.Unmarshal(raw, &a); err != nil {
+				return err
+			}
+			if a.Kind == "text" {
+				fmt.Fprintln(cmd.OutOrStdout(), a.Text)
+			} else {
+				fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\tbytes_b64=%d\n", a.Filename, a.MimeType, len(a.ImageB64))
+			}
+			return nil
+		},
+	}
+	getCmd.Flags().StringVar(&attID, "attachment", "", "Attachment ID from gmail messages get")
+	atts.AddCommand(getCmd)
+	return atts
+}
+
+func newGmailDraftsCmd(opts *globalOpts) *cobra.Command {
+	drafts := &cobra.Command{
+		Use:   "drafts",
+		Short: "Create plain-text Gmail drafts (never sends)",
+		RunE:  func(c *cobra.Command, _ []string) error { return c.Help() },
+	}
+	var subject, body, replyTo string
+	var preview bool
+	createCmd := &cobra.Command{
+		Use:   "create",
+		Short: "Create a plain-text draft (use --body - to read body from stdin)",
+		Example: "  gws-guard gmail drafts create --subject 'Re: Invoice' --body 'Thanks!' --reply-to <msg-id>\n" +
+			"  printf 'Line 1\\nLine 2\\n' | gws-guard gmail drafts create --subject 'Notes' --body -\n" +
+			"  gws-guard gmail drafts create --subject 'Notes' --body 'Preview me' --preview",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			actualBody := body
+			if actualBody == "-" {
+				b, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), 256*1024))
+				if err != nil {
+					return err
+				}
+				actualBody = string(b)
+			}
+			if strings.TrimSpace(subject) == "" || strings.TrimSpace(actualBody) == "" {
+				return &cliError{
+					Code:     "INVALID_USAGE",
+					ExitCode: exitUsage,
+					Message:  "--subject and --body (or --body -) are required",
+					Run:      "gws-guard gmail drafts create --subject <subject> --body -",
+				}
+			}
+			if preview {
+				payload := map[string]any{
+					"preview":  true,
+					"account":  opts.account,
+					"subject":  strings.TrimSpace(core.StripInvisibleUnicode(subject)),
+					"body":     strings.TrimSpace(core.StripInvisibleUnicode(actualBody)),
+					"reply_to": replyTo,
+				}
+				if opts.jsonOut {
+					return writeJSON(cmd.OutOrStdout(), payload)
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "PREVIEW draft (no mutation)\nSubject: %s\n", payload["subject"])
+				if replyTo != "" {
+					fmt.Fprintf(cmd.OutOrStdout(), "Reply-To: %s\n", replyTo)
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "\n%s\n", payload["body"])
+				return nil
+			}
+			sock, err := resolveSocket(opts.socketPath, opts.configPath)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := withTimeout(cmd.Context(), opts)
+			defer cancel()
+			acc, err := resolveAccount(ctx, opts, sock, "gmail_list_accounts")
+			if err != nil {
+				return err
+			}
+			toolArgs := map[string]any{
+				"account": acc,
+				"subject": subject,
+				"body":    actualBody,
+			}
+			if replyTo != "" {
+				toolArgs["reply_to_message_id"] = replyTo
+			}
+			raw, err := callDaemonTool(ctx, sock, "gmail_create_draft", toolArgs)
+			if err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), string(raw))
+				return err
+			}
+			var out gmail.CreateDraftOut
+			if err := json.Unmarshal(raw, &out); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "%s\n", out.DraftID)
+			return nil
+		},
+	}
+	createCmd.Flags().StringVar(&subject, "subject", "", "Plain-text draft subject")
+	createCmd.Flags().StringVar(&body, "body", "", "Plain-text draft body (pass '-' to read from stdin)")
+	createCmd.Flags().StringVar(&replyTo, "reply-to", "", "Optional message ID to reply to")
+	createCmd.Flags().BoolVarP(&preview, "preview", "n", false, "Preview sanitized draft without creating it")
+	drafts.AddCommand(createCmd)
+	return drafts
+}
+
+// --- Calendar commands ---
+
+func newCalendarCmd(opts *globalOpts) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:     "calendar",
+		Aliases: []string{"cal"},
+		Short:   "Query Google Calendar (read-only)",
+		RunE:    func(c *cobra.Command, _ []string) error { return c.Help() },
+	}
+	cmd.AddCommand(
+		newCalendarAccountsCmd(opts),
+		newCalendarCalendarsCmd(opts),
+		newCalendarEventsCmd(opts),
+	)
+	return cmd
+}
+
+func newCalendarAccountsCmd(opts *globalOpts) *cobra.Command {
+	accounts := &cobra.Command{
+		Use:   "accounts",
+		Short: "Manage Calendar accounts",
+		RunE:  func(c *cobra.Command, _ []string) error { return c.Help() },
+	}
+	accounts.AddCommand(&cobra.Command{
+		Use:   "list",
+		Short: "List configured Google Calendar accounts",
+		Example: "  gws-guard calendar accounts list\n" +
+			"  gws-guard calendar accounts list --json",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			sock, err := resolveSocket(opts.socketPath, opts.configPath)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := withTimeout(cmd.Context(), opts)
+			defer cancel()
+			raw, err := callDaemonTool(ctx, sock, "calendar_list_accounts", map[string]any{})
+			if err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), string(raw))
+				return err
+			}
+			var out calendar.ListAccountsOut
+			if err := json.Unmarshal(raw, &out); err != nil {
+				return err
+			}
+			if len(out.Accounts) == 0 {
+				emitEmpty(cmd.OutOrStdout(), "No Calendar accounts configured.")
+				return nil
+			}
+			for _, a := range out.Accounts {
+				fmt.Fprintf(cmd.OutOrStdout(), "%s\twrites=%t\n", a.Account, a.AllowWrites)
+			}
+			return nil
+		},
+	})
+	return accounts
+}
+
+func newCalendarCalendarsCmd(opts *globalOpts) *cobra.Command {
+	cals := &cobra.Command{
+		Use:   "calendars",
+		Short: "Inspect accessible Google Calendars",
+		RunE:  func(c *cobra.Command, _ []string) error { return c.Help() },
+	}
+	cals.AddCommand(&cobra.Command{
+		Use:   "list",
+		Short: "List accessible Google Calendars (excluding blocked calendars)",
+		Example: "  gws-guard calendar calendars list --account personal\n" +
+			"  gws-guard calendar calendars list --json",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			sock, err := resolveSocket(opts.socketPath, opts.configPath)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := withTimeout(cmd.Context(), opts)
+			defer cancel()
+			acc, err := resolveAccount(ctx, opts, sock, "calendar_list_accounts")
+			if err != nil {
+				return err
+			}
+			raw, err := callDaemonTool(ctx, sock, "calendar_list_calendars", map[string]any{"account": acc})
+			if err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), string(raw))
+				return err
+			}
+			var out calendar.ListCalendarsOut
+			if err := json.Unmarshal(raw, &out); err != nil {
+				return err
+			}
+			if len(out.Calendars) == 0 {
+				emitEmpty(cmd.OutOrStdout(), "No accessible calendars.")
+				return nil
+			}
+			for _, c := range out.Calendars {
+				fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\n", c.ID, oneLine(c.Summary), c.TimeZone)
+			}
+			return nil
+		},
+	})
+	return cals
+}
+
+func newCalendarEventsCmd(opts *globalOpts) *cobra.Command {
+	events := &cobra.Command{
+		Use:   "events",
+		Short: "List and read calendar events",
+		RunE:  func(c *cobra.Command, _ []string) error { return c.Help() },
 	}
 
-	out, err := callDaemonTool(ctx, sock, tool, toolArgs)
-	if err != nil {
-		return err
+	var calID, from, to string
+	var maxRes int
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "List sanitized events in a time range",
+		Example: "  gws-guard calendar events list --from 2026-12-30T00:00:00Z --to 2027-01-06T00:00:00Z\n" +
+			"  gws-guard calendar events list --account personal --json",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			sock, err := resolveSocket(opts.socketPath, opts.configPath)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := withTimeout(cmd.Context(), opts)
+			defer cancel()
+			acc, err := resolveAccount(ctx, opts, sock, "calendar_list_accounts")
+			if err != nil {
+				return err
+			}
+			toolArgs := map[string]any{
+				"account":     acc,
+				"calendar_id": calID,
+				"max_results": maxRes,
+			}
+			if from != "" {
+				toolArgs["time_min"] = from
+			}
+			if to != "" {
+				toolArgs["time_max"] = to
+			}
+			raw, err := callDaemonTool(ctx, sock, "calendar_list_events", toolArgs)
+			if err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), string(raw))
+				return err
+			}
+			var out calendar.ListEventsOut
+			if err := json.Unmarshal(raw, &out); err != nil {
+				return err
+			}
+			if len(out.Events) == 0 {
+				emitEmpty(cmd.OutOrStdout(), "No events found.")
+				return nil
+			}
+			for _, e := range out.Events {
+				fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\t%s\n", e.ID, e.Start, e.End, oneLine(e.Summary))
+			}
+			return nil
+		},
 	}
-	fmt.Println(string(out))
-	return nil
+	listCmd.Flags().StringVar(&calID, "calendar", "primary", "Calendar ID")
+	listCmd.Flags().StringVar(&from, "from", "", "RFC3339 start time")
+	listCmd.Flags().StringVar(&to, "to", "", "RFC3339 end time")
+	listCmd.Flags().IntVar(&maxRes, "max", 20, "Maximum events to return")
+
+	var getCalID string
+	getCmd := &cobra.Command{
+		Use:   "get <event-id>",
+		Short: "Get a single sanitized calendar event",
+		Example: "  gws-guard calendar events get ev123\n" +
+			"  gws-guard calendar events get ev123 --account personal --json",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			sock, err := resolveSocket(opts.socketPath, opts.configPath)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := withTimeout(cmd.Context(), opts)
+			defer cancel()
+			acc, err := resolveAccount(ctx, opts, sock, "calendar_list_accounts")
+			if err != nil {
+				return err
+			}
+			raw, err := callDaemonTool(ctx, sock, "calendar_get_event", map[string]any{
+				"account":     acc,
+				"calendar_id": getCalID,
+				"event_id":    args[0],
+			})
+			if err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), string(raw))
+				return err
+			}
+			var e calendar.SanitizedEvent
+			if err := json.Unmarshal(raw, &e); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "ID: %s\nSummary: %s\nStart: %s\nEnd: %s\n", e.ID, e.Summary, e.Start, e.End)
+			if e.Location != "" {
+				fmt.Fprintf(cmd.OutOrStdout(), "Location: %s\n", e.Location)
+			}
+			if e.Description != "" {
+				fmt.Fprintf(cmd.OutOrStdout(), "\n%s\n", e.Description)
+			}
+			return nil
+		},
+	}
+	getCmd.Flags().StringVar(&getCalID, "calendar", "primary", "Calendar ID")
+
+	events.AddCommand(listCmd, getCmd)
+	return events
 }

@@ -2,233 +2,355 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
-	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/joaodrp/gws-guard/internal/core"
 	"github.com/joaodrp/gws-guard/internal/services/calendar"
 	"github.com/joaodrp/gws-guard/internal/services/gmail"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/spf13/cobra"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 )
 
-const version = "0.1.0"
+const (
+	version = "0.1.0"
+	docsURL = "https://github.com/joaodrp/gws-guard#readme"
+
+	exitOK       = 0
+	exitRuntime  = 1
+	exitUsage    = 2
+	exitAuth     = 3
+	exitNotFound = 4
+	exitSIGINT   = 130
+	exitSIGTERM  = 143
+)
+
+type cliError struct {
+	Code      string `json:"code"`
+	ExitCode  int    `json:"exit_code"`
+	Message   string `json:"message"`
+	Run       string `json:"run,omitempty"`
+	Retryable bool   `json:"retryable"`
+}
+
+func (e *cliError) Error() string { return e.Message }
+
+type globalOpts struct {
+	configPath string
+	socketPath string
+	account    string
+	jsonOut    bool
+	timeout    time.Duration
+}
 
 func main() {
-	log.SetFlags(0)
-	if len(os.Args) < 2 {
-		usage()
-		os.Exit(2)
-	}
-
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	cmd := os.Args[1]
-	args := os.Args[2:]
-	var err error
-	switch cmd {
-	case "serve":
-		err = cmdServe(ctx, args)
-	case "daemon":
-		err = cmdDaemon(ctx, args)
-	case "connect":
-		err = cmdConnect(ctx, args)
-	case "gmail":
-		err = cmdGmail(ctx, args)
-	case "calendar", "cal":
-		err = cmdCalendar(ctx, args)
-	case "auth":
-		err = cmdAuth(ctx, args)
-	case "doctor":
-		err = cmdDoctor(args)
-	case "version", "-v", "--version":
-		fmt.Println("gws-guard", version)
+	var caughtSig os.Signal
+	go func() {
+		if s, ok := <-sigCh; ok {
+			caughtSig = s
+			cancel()
+		}
+	}()
+
+	opts := &globalOpts{}
+	root := newRootCmd(opts)
+	root.SetContext(ctx)
+
+	err := root.Execute()
+	if caughtSig != nil {
+		if caughtSig == syscall.SIGTERM {
+			os.Exit(exitSIGTERM)
+		}
+		os.Exit(exitSIGINT)
+	}
+	if err == nil {
 		return
-	case "-h", "--help", "help":
-		usage()
-		return
-	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", cmd)
-		usage()
-		os.Exit(2)
 	}
-	if err != nil {
-		log.Fatalf("gws-guard %s: %v", cmd, err)
-	}
+	ce := classifyError(err)
+	writeCLIError(root.ErrOrStderr(), ce, opts.jsonOut)
+	os.Exit(ce.ExitCode)
 }
 
-func usage() {
-	fmt.Fprintf(os.Stderr, `gws-guard %s — guarded Google Workspace MCP proxy
+func newRootCmd(opts *globalOpts) *cobra.Command {
+	root := &cobra.Command{
+		Use:   "gws-guard",
+		Short: "Guarded Google Workspace MCP proxy and CLI",
+		Long: "gws-guard proxies Gmail and Google Calendar with hard OAuth scope\n" +
+			"allowlists, fail-closed 2FA/password-reset quarantine, and prompt-injection\n" +
+			"sanitization.\n\nDocs: " + docsURL,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return cmd.Help()
+		},
+	}
 
-Usage:
-  gws-guard serve    [--config PATH]                     Run MCP server over stdio
-  gws-guard daemon   [--config PATH] [--socket PATH]     Run hardened UDS daemon
-  gws-guard connect  [--socket PATH] [--config PATH]     Thin stdio bridge to UDS daemon
-  gws-guard gmail    <accounts|labels|search|get|thread|attachment|draft> [flags]
-  gws-guard calendar <accounts|list|events|get> [flags]
-  gws-guard auth     --account NAME --service gmail|calendar [--config PATH]
-  gws-guard doctor   [--config PATH]                     Verify config and stored OAuth scopes
-  gws-guard version
-`, version)
+	pf := root.PersistentFlags()
+	pf.StringVar(&opts.configPath, "config", os.Getenv("GWS_GUARD_CONFIG"), "Path to config.toml (env: GWS_GUARD_CONFIG)")
+	pf.StringVar(&opts.socketPath, "socket", "", "Daemon Unix domain socket path (env: GWS_GUARD_SOCKET)")
+	pf.StringVar(&opts.account, "account", "", "Account name (env: GWS_GUARD_ACCOUNT; auto-selected if only one)")
+	pf.BoolVar(&opts.jsonOut, "json", false, "Emit machine-readable JSON on stdout (and JSON errors on stderr)")
+	pf.DurationVar(&opts.timeout, "timeout", 30*time.Second, "Timeout for daemon/upstream requests")
+
+	// Reject unknown commands/flags with semantic exit code 2.
+	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
+		return &cliError{Code: "INVALID_USAGE", ExitCode: exitUsage, Message: err.Error(), Run: "gws-guard --help"}
+	})
+
+	root.AddCommand(
+		newServeCmd(opts),
+		newDaemonCmd(opts),
+		newConnectCmd(opts),
+		newGmailCmd(opts),
+		newCalendarCmd(opts),
+		newAuthCmd(opts),
+		newDoctorCmd(opts),
+		newVersionCmd(opts),
+	)
+	return root
 }
 
-func cmdServe(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	cfgPath := fs.String("config", "", "Path to config.toml")
-	_ = fs.Parse(args)
-
-	cfg, err := core.LoadConfig(*cfgPath)
-	if err != nil {
-		return err
-	}
-	srv, err := buildServer(ctx, cfg)
-	if err != nil {
-		return err
-	}
-	return core.ServeStdio(ctx, srv)
-}
-
-func cmdDaemon(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
-	cfgPath := fs.String("config", "", "Path to config.toml")
-	sockPath := fs.String("socket", "", "Override Unix domain socket path")
-	_ = fs.Parse(args)
-
-	cfg, err := core.LoadConfig(*cfgPath)
-	if err != nil {
-		return err
-	}
-	if *sockPath != "" {
-		cfg.SocketPath = *sockPath
-	}
-	audit := core.NewAuditLogger(cfg.AuditLogPath)
-	// Pre-build shared upstreams & guards once; each UDS client gets its own MCP server wrapper.
-	guards, err := buildGuards(ctx, cfg, audit)
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(os.Stderr, "gws-guard daemon %s listening on %s\n", version, cfg.SocketPath)
-	return core.ServeUnixSocket(ctx, cfg.SocketPath, func(_ int) *mcp.Server {
-		s := mcp.NewServer(&mcp.Implementation{Name: "gws-guard", Version: version}, nil)
-		for _, g := range guards {
-			g.RegisterTools(s)
-		}
-		return s
-	}, audit)
-}
-
-func cmdConnect(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("connect", flag.ExitOnError)
-	sockPath := fs.String("socket", "", "Unix domain socket path")
-	cfgPath := fs.String("config", "", "Path to config.toml (used if --socket omitted)")
-	_ = fs.Parse(args)
-
-	target := *sockPath
-	if target == "" {
-		cfg, err := core.LoadConfig(*cfgPath)
-		if err != nil {
-			return err
-		}
-		target = cfg.SocketPath
-	}
-	return core.ConnectUnixSocket(ctx, target)
-}
-
-func cmdAuth(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("auth", flag.ExitOnError)
-	cfgPath := fs.String("config", "", "Path to config.toml")
-	account := fs.String("account", "", "Account name from config.toml")
-	service := fs.String("service", "", "Service: gmail or calendar")
-	_ = fs.Parse(args)
-
-	if *account == "" || *service == "" {
-		return errors.New("--account and --service (gmail|calendar) are required")
-	}
-	cfg, err := core.LoadConfig(*cfgPath)
-	if err != nil {
-		return err
-	}
-	acc, ok := cfg.Accounts[*account]
-	if !ok {
-		return fmt.Errorf("account %q not found in config", *account)
-	}
-	store := core.NewTokenStore(cfg.DataDir)
-
-	var clientID, clientSecret string
-	var scopes []string
-	switch *service {
-	case "gmail":
-		if acc.Gmail == nil || !acc.Gmail.Enabled {
-			return fmt.Errorf("gmail is not enabled for account %q", *account)
-		}
-		clientID = acc.Gmail.ClientID
-		if acc.Gmail.ClientSecretEnv != "" {
-			clientSecret = os.Getenv(acc.Gmail.ClientSecretEnv)
-		}
-		scopes = gmail.RequiredScopes(acc.Gmail)
-	case "calendar":
-		if acc.Calendar == nil || !acc.Calendar.Enabled {
-			return fmt.Errorf("calendar is not enabled for account %q", *account)
-		}
-		clientID = acc.Calendar.ClientID
-		if acc.Calendar.ClientSecretEnv != "" {
-			clientSecret = os.Getenv(acc.Calendar.ClientSecretEnv)
-		}
-		scopes = calendar.RequiredScopes(acc.Calendar)
-	default:
-		return fmt.Errorf("unsupported service %q (expected gmail or calendar)", *service)
-	}
-
-	st, err := core.RunPKCEAuthFlow(ctx, store, *account, *service, clientID, clientSecret, scopes, nil)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("Authorized %s/%s with verified scopes: %v\n", *account, *service, st.GrantedScopes)
-	return nil
-}
-
-func cmdDoctor(args []string) error {
-	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
-	cfgPath := fs.String("config", "", "Path to config.toml")
-	_ = fs.Parse(args)
-
-	cfg, err := core.LoadConfig(*cfgPath)
-	if err != nil {
-		return err
-	}
-	store := core.NewTokenStore(cfg.DataDir)
-	failed := false
-	for name, acc := range cfg.Accounts {
-		if acc.Gmail != nil && acc.Gmail.Enabled {
-			req := gmail.RequiredScopes(acc.Gmail)
-			if st, err := store.Load(name, "gmail", req, nil); err != nil {
-				fmt.Printf("FAIL  %s/gmail: %v\n", name, err)
-				failed = true
-			} else {
-				fmt.Printf("OK    %s/gmail: scopes=%v\n", name, st.GrantedScopes)
+func newServeCmd(opts *globalOpts) *cobra.Command {
+	return &cobra.Command{
+		Use:   "serve",
+		Short: "Run MCP server over stdio",
+		Example: "  gws-guard serve\n" +
+			"  gws-guard serve --config ~/.config/gws-guard/config.toml",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := core.LoadConfig(opts.configPath)
+			if err != nil {
+				return err
 			}
-		}
-		if acc.Calendar != nil && acc.Calendar.Enabled {
-			req := calendar.RequiredScopes(acc.Calendar)
-			if st, err := store.Load(name, "calendar", req, nil); err != nil {
-				fmt.Printf("FAIL  %s/calendar: %v\n", name, err)
-				failed = true
-			} else {
-				fmt.Printf("OK    %s/calendar: scopes=%v\n", name, st.GrantedScopes)
+			srv, err := buildServer(cmd.Context(), cfg)
+			if err != nil {
+				return err
 			}
-		}
+			return core.ServeStdio(cmd.Context(), srv)
+		},
 	}
-	if failed {
-		return errors.New("one or more accounts failed doctor checks")
+}
+
+func newDaemonCmd(opts *globalOpts) *cobra.Command {
+	return &cobra.Command{
+		Use:   "daemon",
+		Short: "Run hardened Unix domain socket daemon",
+		Example: "  gws-guard daemon\n" +
+			"  gws-guard daemon --socket /run/user/1000/gws-guard.sock",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := core.LoadConfig(opts.configPath)
+			if err != nil {
+				return err
+			}
+			if opts.socketPath != "" {
+				cfg.SocketPath = opts.socketPath
+			}
+			audit := core.NewAuditLogger(cfg.AuditLogPath)
+			guards, err := buildGuards(cmd.Context(), cfg, audit)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.ErrOrStderr(), "gws-guard daemon %s listening on %s\n", version, cfg.SocketPath)
+			return core.ServeUnixSocket(cmd.Context(), cfg.SocketPath, func(_ int) *mcp.Server {
+				s := mcp.NewServer(&mcp.Implementation{Name: "gws-guard", Version: version}, nil)
+				for _, g := range guards {
+					g.RegisterTools(s)
+				}
+				return s
+			}, audit)
+		},
 	}
-	return nil
+}
+
+func newConnectCmd(opts *globalOpts) *cobra.Command {
+	return &cobra.Command{
+		Use:   "connect",
+		Short: "Bridge MCP stdio to a running gws-guard UDS daemon",
+		Example: "  gws-guard connect\n" +
+			"  gws-guard connect --socket ~/.local/state/gws-guard/gws-guard.sock",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			target, err := resolveSocket(opts.socketPath, opts.configPath)
+			if err != nil {
+				return err
+			}
+			return core.ConnectUnixSocket(cmd.Context(), target)
+		},
+	}
+}
+
+func newAuthCmd(opts *globalOpts) *cobra.Command {
+	var service string
+	cmd := &cobra.Command{
+		Use:   "auth",
+		Short: "Authorize an account/service via OAuth2 PKCE",
+		Example: "  gws-guard auth --account personal --service gmail\n" +
+			"  gws-guard auth --account personal --service calendar",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if opts.account == "" || service == "" {
+				return &cliError{
+					Code:     "INVALID_USAGE",
+					ExitCode: exitUsage,
+					Message:  "--account and --service (gmail|calendar) are required",
+					Run:      "gws-guard auth --account <name> --service gmail",
+				}
+			}
+			cfg, err := core.LoadConfig(opts.configPath)
+			if err != nil {
+				return err
+			}
+			acc, ok := cfg.Accounts[opts.account]
+			if !ok {
+				return &cliError{
+					Code:     "NOT_FOUND",
+					ExitCode: exitNotFound,
+					Message:  fmt.Sprintf("account %q not found in config", opts.account),
+				}
+			}
+			store := core.NewTokenStore(cfg.DataDir)
+
+			var clientID, clientSecret string
+			var scopes []string
+			switch service {
+			case "gmail":
+				if acc.Gmail == nil || !acc.Gmail.Enabled {
+					return fmt.Errorf("gmail is not enabled for account %q", opts.account)
+				}
+				clientID = acc.Gmail.ClientID
+				if acc.Gmail.ClientSecretEnv != "" {
+					clientSecret = os.Getenv(acc.Gmail.ClientSecretEnv)
+				}
+				scopes = gmail.RequiredScopes(acc.Gmail)
+			case "calendar":
+				if acc.Calendar == nil || !acc.Calendar.Enabled {
+					return fmt.Errorf("calendar is not enabled for account %q", opts.account)
+				}
+				clientID = acc.Calendar.ClientID
+				if acc.Calendar.ClientSecretEnv != "" {
+					clientSecret = os.Getenv(acc.Calendar.ClientSecretEnv)
+				}
+				scopes = calendar.RequiredScopes(acc.Calendar)
+			default:
+				return &cliError{
+					Code:     "INVALID_USAGE",
+					ExitCode: exitUsage,
+					Message:  fmt.Sprintf("unsupported service %q (expected gmail or calendar)", service),
+				}
+			}
+
+			st, err := core.RunPKCEAuthFlow(cmd.Context(), store, opts.account, service, clientID, clientSecret, scopes, nil)
+			if err != nil {
+				return &cliError{Code: "AUTH_FAILED", ExitCode: exitAuth, Message: err.Error()}
+			}
+			if opts.jsonOut {
+				return writeJSON(cmd.OutOrStdout(), map[string]any{
+					"account":        opts.account,
+					"service":        service,
+					"granted_scopes": st.GrantedScopes,
+				})
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "authorized %s/%s (%d scopes)\n", opts.account, service, len(st.GrantedScopes))
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&service, "service", "", "Service to authorize: gmail or calendar")
+	return cmd
+}
+
+func newDoctorCmd(opts *globalOpts) *cobra.Command {
+	return &cobra.Command{
+		Use:   "doctor",
+		Short: "Verify config, stored OAuth tokens, and granted scopes",
+		Example: "  gws-guard doctor\n" +
+			"  gws-guard doctor --json",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := core.LoadConfig(opts.configPath)
+			if err != nil {
+				return err
+			}
+			store := core.NewTokenStore(cfg.DataDir)
+			type checkResult struct {
+				Account string   `json:"account"`
+				Service string   `json:"service"`
+				Status  string   `json:"status"`
+				Scopes  []string `json:"scopes,omitempty"`
+				Error   string   `json:"error,omitempty"`
+			}
+			results := make([]checkResult, 0)
+			failed := false
+			check := func(name, svc string, req []string, expectedClientID string) {
+				st, err := store.Load(name, svc, req, nil)
+				if err == nil && (expectedClientID == "" || st.ClientID == "" || st.ClientID != expectedClientID) {
+					err = errors.New("stored token client_id missing or mismatch")
+				}
+				if err != nil {
+					failed = true
+					results = append(results, checkResult{Account: name, Service: svc, Status: "fail", Error: err.Error()})
+					if !opts.jsonOut {
+						fmt.Fprintf(cmd.ErrOrStderr(), "FAIL\t%s/%s\t%v\n", name, svc, err)
+					}
+					return
+				}
+				results = append(results, checkResult{Account: name, Service: svc, Status: "ok", Scopes: st.GrantedScopes})
+				if !opts.jsonOut {
+					fmt.Fprintf(cmd.OutOrStdout(), "OK\t%s/%s\t%s\n", name, svc, strings.Join(st.GrantedScopes, ","))
+				}
+			}
+			for name, acc := range cfg.Accounts {
+				if acc.Gmail != nil && acc.Gmail.Enabled {
+					check(name, "gmail", gmail.RequiredScopes(acc.Gmail), acc.Gmail.ClientID)
+				}
+				if acc.Calendar != nil && acc.Calendar.Enabled {
+					check(name, "calendar", calendar.RequiredScopes(acc.Calendar), acc.Calendar.ClientID)
+				}
+			}
+			if opts.jsonOut {
+				_ = writeJSON(cmd.OutOrStdout(), map[string]any{"checks": results, "ok": !failed})
+			}
+			if failed {
+				return &cliError{
+					Code:     "AUTH_CHECK_FAILED",
+					ExitCode: exitAuth,
+					Message:  "one or more accounts failed doctor checks",
+					Run:      "gws-guard auth --account <name> --service <gmail|calendar>",
+				}
+			}
+			return nil
+		},
+	}
+}
+
+func newVersionCmd(opts *globalOpts) *cobra.Command {
+	return &cobra.Command{
+		Use:   "version",
+		Short: "Print gws-guard version",
+		Example: "  gws-guard version\n" +
+			"  gws-guard version --json",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if opts.jsonOut {
+				return writeJSON(cmd.OutOrStdout(), map[string]string{"name": "gws-guard", "version": version})
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "gws-guard %s\n", version)
+			return nil
+		},
+	}
 }
 
 // --- Wiring ---
@@ -284,7 +406,12 @@ func buildGuards(ctx context.Context, cfg *core.Config, audit *core.AuditLogger)
 			}
 			ts, err := store.TokenSource(ctx, oauthCfg, name, "gmail", req, nil)
 			if err != nil {
-				return nil, fmt.Errorf("load %s/gmail token: %w", name, err)
+				return nil, &cliError{
+					Code:     "AUTH_REQUIRED",
+					ExitCode: exitAuth,
+					Message:  fmt.Sprintf("load %s/gmail token: %v", name, err),
+					Run:      fmt.Sprintf("gws-guard auth --account %s --service gmail", name),
+				}
 			}
 			gmailUpstreams.byAccount[name] = &core.MCPAccountUpstream{
 				Endpoint:   acc.Gmail.Endpoint,
@@ -301,7 +428,12 @@ func buildGuards(ctx context.Context, cfg *core.Config, audit *core.AuditLogger)
 			}
 			ts, err := store.TokenSource(ctx, oauthCfg, name, "calendar", req, nil)
 			if err != nil {
-				return nil, fmt.Errorf("load %s/calendar token: %w", name, err)
+				return nil, &cliError{
+					Code:     "AUTH_REQUIRED",
+					ExitCode: exitAuth,
+					Message:  fmt.Sprintf("load %s/calendar token: %v", name, err),
+					Run:      fmt.Sprintf("gws-guard auth --account %s --service calendar", name),
+				}
 			}
 			calUpstreams.byAccount[name] = &core.MCPAccountUpstream{
 				Endpoint:   acc.Calendar.Endpoint,
@@ -314,4 +446,46 @@ func buildGuards(ctx context.Context, cfg *core.Config, audit *core.AuditLogger)
 		gmail.NewGuard(cfg, gmailUpstreams, gmailUpstreams, audit, limiter),
 		calendar.NewGuard(cfg, calUpstreams, audit, limiter),
 	}, nil
+}
+
+func classifyError(err error) *cliError {
+	var ce *cliError
+	if errors.As(err, &ce) {
+		return ce
+	}
+	msg := err.Error()
+	low := strings.ToLower(msg)
+	switch {
+	case strings.Contains(low, "unknown command") || strings.Contains(low, "unknown flag") ||
+		strings.Contains(low, "accepts ") && strings.Contains(low, "arg(s)") ||
+		strings.Contains(low, "required flag"):
+		return &cliError{Code: "INVALID_USAGE", ExitCode: exitUsage, Message: msg, Run: "gws-guard --help"}
+	case strings.Contains(low, "not found"):
+		return &cliError{Code: "NOT_FOUND", ExitCode: exitNotFound, Message: msg}
+	case strings.Contains(low, "oauth") || strings.Contains(low, "scope") || strings.Contains(low, "token"):
+		return &cliError{Code: "AUTH_ERROR", ExitCode: exitAuth, Message: msg, Run: "gws-guard doctor"}
+	default:
+		return &cliError{Code: "RUNTIME_ERROR", ExitCode: exitRuntime, Message: msg}
+	}
+}
+
+func writeCLIError(w interface{ Write([]byte) (int, error) }, ce *cliError, asJSON bool) {
+	if asJSON {
+		b, _ := json.Marshal(map[string]any{"error": ce})
+		_, _ = fmt.Fprintln(w, string(b))
+		return
+	}
+	_, _ = fmt.Fprintf(w, "Error: %s\n", ce.Message)
+	if ce.Run != "" {
+		_, _ = fmt.Fprintf(w, "Run: %s\n", ce.Run)
+	}
+}
+
+func writeJSON(w interface{ Write([]byte) (int, error) }, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(w, string(b))
+	return err
 }
