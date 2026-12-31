@@ -521,10 +521,12 @@ func newApproveCmd(opts *globalOpts) *cobra.Command {
 }
 
 func newDoctorCmd(opts *globalOpts) *cobra.Command {
-	return &cobra.Command{
+	var offline bool
+	cmd := &cobra.Command{
 		Use:   "doctor",
-		Short: "Verify config, stored OAuth tokens, and granted scopes",
+		Short: "Verify config, stored OAuth tokens, and granted scopes (live tokeninfo by default)",
 		Example: "  gws-guard doctor\n" +
+			"  gws-guard doctor --offline\n" +
 			"  gws-guard doctor --json",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -537,6 +539,7 @@ func newDoctorCmd(opts *globalOpts) *cobra.Command {
 				Account string   `json:"account"`
 				Service string   `json:"service"`
 				Status  string   `json:"status"`
+				Mode    string   `json:"mode,omitempty"`
 				Scopes  []string `json:"scopes,omitempty"`
 				Error   string   `json:"error,omitempty"`
 			}
@@ -545,15 +548,33 @@ func newDoctorCmd(opts *globalOpts) *cobra.Command {
 			stOut := newStyler(cmd.OutOrStdout())
 			stErr := newStyler(cmd.ErrOrStderr())
 			failed := false
-			check := func(name, svc string, req []string, expectedClientID string) {
-				st, err := store.Load(name, svc, req, nil)
-				if err == nil && (expectedClientID == "" || st.ClientID == "" || st.ClientID != expectedClientID) {
-					err = errors.New("stored token client_id missing or mismatch")
+			checkMode := "live"
+			if offline {
+				checkMode = "offline"
+			}
+			check := func(name, svc string, req []string, expectedClientID, secretEnv string) {
+				var st *core.StoredToken
+				var err error
+				if offline {
+					st, err = store.Load(name, svc, req, nil)
+					if err == nil && (expectedClientID == "" || st.ClientID == "" || st.ClientID != expectedClientID) {
+						err = errors.New("stored token client_id missing or mismatch")
+					}
+				} else {
+					ctx, cancel := withTimeout(cmd.Context(), opts)
+					defer cancel()
+					oauthCfg := &oauth2.Config{
+						ClientID:     expectedClientID,
+						ClientSecret: store.ResolveClientSecret(name, svc, secretEnv),
+						Endpoint:     google.Endpoint,
+						Scopes:       req,
+					}
+					st, err = store.VerifyStoredTokenLive(ctx, oauthCfg, name, svc, req, nil)
 				}
 				target := name + "/" + svc
 				if err != nil {
 					failed = true
-					results = append(results, checkResult{Account: name, Service: svc, Status: "fail", Error: err.Error()})
+					results = append(results, checkResult{Account: name, Service: svc, Status: "fail", Mode: checkMode, Error: err.Error()})
 					if !opts.jsonOut {
 						if isWriterTTY(cmd.OutOrStdout()) {
 							outRows = append(outRows, []string{"FAIL", target, err.Error()})
@@ -564,7 +585,7 @@ func newDoctorCmd(opts *globalOpts) *cobra.Command {
 					}
 					return
 				}
-				results = append(results, checkResult{Account: name, Service: svc, Status: "ok", Scopes: st.GrantedScopes})
+				results = append(results, checkResult{Account: name, Service: svc, Status: "ok", Mode: checkMode, Scopes: st.GrantedScopes})
 				if !opts.jsonOut {
 					scopeList := strings.Join(st.GrantedScopes, ",")
 					outRows = append(outRows, []string{"OK", target, scopeList})
@@ -583,10 +604,10 @@ func newDoctorCmd(opts *globalOpts) *cobra.Command {
 					if acc.Gmail.AllowAttachments {
 						anyAttachments = true
 					}
-					check(name, "gmail", gmail.RequiredScopes(acc.Gmail), acc.Gmail.ClientID)
+					check(name, "gmail", gmail.RequiredScopes(acc.Gmail), acc.Gmail.ClientID, acc.Gmail.ClientSecretEnv)
 				}
 				if acc.Calendar != nil && acc.Calendar.Enabled {
-					check(name, "calendar", calendar.RequiredScopes(acc.Calendar), acc.Calendar.ClientID)
+					check(name, "calendar", calendar.RequiredScopes(acc.Calendar), acc.Calendar.ClientID, acc.Calendar.ClientSecretEnv)
 				}
 			}
 			if anyAttachments {
@@ -613,7 +634,9 @@ func newDoctorCmd(opts *globalOpts) *cobra.Command {
 				writeTable(cmd.OutOrStdout(), outRows, outStyled)
 			}
 			if opts.jsonOut {
-				_ = writeJSON(cmd.OutOrStdout(), map[string]any{"checks": results, "ok": !failed})
+				if jerr := writeJSON(cmd.OutOrStdout(), map[string]any{"checks": results, "mode": checkMode, "ok": !failed}); jerr != nil {
+					return jerr
+				}
 			}
 			if failed {
 				return &cliError{
@@ -626,6 +649,8 @@ func newDoctorCmd(opts *globalOpts) *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&offline, "offline", false, "Check local token metadata/scopes only without calling Google tokeninfo")
+	return cmd
 }
 
 func newVersionCmd(opts *globalOpts) *cobra.Command {

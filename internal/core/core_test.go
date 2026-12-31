@@ -222,6 +222,38 @@ func TestParseOAuthCallbackURL(t *testing.T) {
 	if _, err := parseOAuthCallbackURL("http://127.0.0.1:43210/callback?state=st123", "st123"); err == nil {
 		t.Fatal("expected missing code to be rejected")
 	}
+	if _, err := parseOAuthCallbackURL("https://evil.example/callback?state=st123&code=cd456", "st123"); err == nil {
+		t.Fatal("expected non-loopback callback origin to be rejected")
+	}
+}
+
+func TestPersistingTokenSourceVerifiesFirstUse(t *testing.T) {
+	req := []string{"https://www.googleapis.com/auth/gmail.messages.readonly"}
+	stored := &StoredToken{
+		Token:         &oauth2.Token{AccessToken: "at_1", Expiry: time.Now().Add(time.Hour)},
+		GrantedScopes: req,
+		ClientID:      "cid-1",
+		Account:       "personal",
+		Service:       "gmail",
+	}
+	calls := 0
+	pts := &persistingTokenSource{
+		base:           oauth2.StaticTokenSource(stored.Token),
+		store:          NewTokenStoreWithMode(t.TempDir(), "file"),
+		stored:         stored,
+		clientID:       "cid-1",
+		requiredScopes: req,
+		verifyFn: func(_ context.Context, _ string) ([]string, string, error) {
+			calls++
+			return req, "wrong-client-id", nil
+		},
+	}
+	if _, err := pts.Token(); err == nil || !strings.Contains(err.Error(), "audience") {
+		t.Fatalf("expected first-use audience mismatch rejection, got %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 verifyFn call on first use, got %d", calls)
+	}
 }
 
 func TestCallToolWithElicitationFlow(t *testing.T) {

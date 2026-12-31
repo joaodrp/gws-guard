@@ -157,6 +157,7 @@ func TestDoctorReportsPdftotextStatus(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.toml")
 	cfgTOML := "data_dir = " + `"` + dir + `"` + "\n" +
+		"token_store = \"file\"\n" +
 		"[accounts.personal.gmail]\n" +
 		"enabled = true\n" +
 		"client_id = \"cid-1\"\n" +
@@ -164,9 +165,9 @@ func TestDoctorReportsPdftotextStatus(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// Run with empty PATH so pdftotext is guaranteed missing -> expect warn check in JSON.
+	// Run offline with empty PATH so pdftotext is guaranteed missing -> expect warn check in JSON.
 	t.Setenv("PATH", "")
-	stdout, _, _ := runCLI(t, "", "doctor", "--config", cfgPath, "--json")
+	stdout, _, _ := runCLI(t, "", "doctor", "--offline", "--config", cfgPath, "--json")
 	if !strings.Contains(stdout, `"service": "pdftotext"`) || !strings.Contains(stdout, `"status": "warn"`) {
 		t.Fatalf("expected doctor --json to include pdftotext warn check, got %q", stdout)
 	}

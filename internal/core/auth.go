@@ -159,19 +159,28 @@ func (ts *TokenStore) Save(st *StoredToken, requiredScopes []string, extraForbid
 
 	copyTok := *st
 	copyTok.UpdatedAt = time.Now().UTC()
-	data, err := json.MarshalIndent(&copyTok, "", "  ")
+	// Compact JSON keeps keyring payloads well below macOS `security -i`'s 4095-byte line limit.
+	compactData, err := json.Marshal(&copyTok)
+	if err != nil {
+		return err
+	}
+	prettyData, err := json.MarshalIndent(&copyTok, "", "  ")
 	if err != nil {
 		return err
 	}
 
 	if ts.mode == "keyring" || ts.mode == "auto" {
-		if err := keyring.Set(keyringService, keyringTokenKey(st.Account, st.Service), string(data)); err == nil {
+		if err := keyring.Set(keyringService, keyringTokenKey(st.Account, st.Service), string(compactData)); err == nil {
+			// Remove any leftover file copy to prevent keyring/file split-brain in auto mode.
+			_ = os.Remove(ts.tokenPath(st.Account, st.Service))
 			st.UpdatedAt = copyTok.UpdatedAt
 			return nil
 		} else if ts.mode == "keyring" {
 			return fmt.Errorf("save token to OS keyring: %w", err)
 		}
 		// In "auto" mode, fall through to 0600 file when no desktop keyring is available (e.g. headless systemd).
+		// Best-effort delete any stale keyring entry so subsequent loads read the newer file.
+		_ = keyring.Delete(keyringService, keyringTokenKey(st.Account, st.Service))
 	}
 
 	if err := os.MkdirAll(ts.dir, 0o700); err != nil {
@@ -189,7 +198,7 @@ func (ts *TokenStore) Save(st *StoredToken, requiredScopes []string, extraForbid
 		cleanupTmp()
 		return err
 	}
-	if _, err := tmpFile.Write(append(data, '\n')); err != nil {
+	if _, err := tmpFile.Write(append(prettyData, '\n')); err != nil {
 		_ = tmpFile.Close()
 		cleanupTmp()
 		return err
@@ -247,8 +256,18 @@ func (ts *TokenStore) Load(account, service string, requiredScopes []string, ext
 	return &st, nil
 }
 
-// TokenSource returns an auto-refreshing oauth2.TokenSource that re-verifies
-// refreshed tokens against tokeninfo (scopes + audience) and persists before updating memory.
+func newBoundedOAuthHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 20 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// TokenSource returns an auto-refreshing oauth2.TokenSource that verifies the
+// access token against Google's tokeninfo endpoint on first use AND on every
+// refresh (scopes + audience), persisting refreshed tokens before updating memory.
 func (ts *TokenStore) TokenSource(ctx context.Context, oauthCfg *oauth2.Config, account, service string, requiredScopes []string, extraForbidden map[string]string) (oauth2.TokenSource, error) {
 	st, err := ts.Load(account, service, requiredScopes, extraForbidden)
 	if err != nil {
@@ -257,7 +276,8 @@ func (ts *TokenStore) TokenSource(ctx context.Context, oauthCfg *oauth2.Config, 
 	if oauthCfg.ClientID == "" || st.ClientID == "" || st.ClientID != oauthCfg.ClientID {
 		return nil, fmt.Errorf("stored token %s/%s client_id missing or mismatch (re-run gws-guard auth)", account, service)
 	}
-	base := oauthCfg.TokenSource(ctx, st.Token)
+	oauthCtx := context.WithValue(ctx, oauth2.HTTPClient, newBoundedOAuthHTTPClient())
+	base := oauthCfg.TokenSource(oauthCtx, st.Token)
 	return &persistingTokenSource{
 		base:           base,
 		store:          ts,
@@ -265,7 +285,21 @@ func (ts *TokenStore) TokenSource(ctx context.Context, oauthCfg *oauth2.Config, 
 		clientID:       oauthCfg.ClientID,
 		requiredScopes: requiredScopes,
 		extraForbidden: extraForbidden,
+		verifyFn:       verifyTokenInfo,
 	}, nil
+}
+
+// VerifyStoredTokenLive refreshes if needed and verifies the active access token
+// against Google's tokeninfo endpoint (catching revoked grants, wrong audience, or broadened scopes).
+func (ts *TokenStore) VerifyStoredTokenLive(ctx context.Context, oauthCfg *oauth2.Config, account, service string, requiredScopes []string, extraForbidden map[string]string) (*StoredToken, error) {
+	src, err := ts.TokenSource(ctx, oauthCfg, account, service, requiredScopes, extraForbidden)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := src.Token(); err != nil {
+		return nil, err
+	}
+	return ts.Load(account, service, requiredScopes, extraForbidden)
 }
 
 type persistingTokenSource struct {
@@ -276,6 +310,8 @@ type persistingTokenSource struct {
 	clientID       string
 	requiredScopes []string
 	extraForbidden map[string]string
+	verified       bool
+	verifyFn       func(context.Context, string) ([]string, string, error)
 }
 
 func (p *persistingTokenSource) Token() (*oauth2.Token, error) {
@@ -283,27 +319,38 @@ func (p *persistingTokenSource) Token() (*oauth2.Token, error) {
 	defer p.mu.Unlock()
 	tok, err := p.base.Token()
 	if err != nil {
-		return nil, errors.New("OAuth token refresh failed")
+		return nil, errors.New("OAuth token refresh failed (token may be revoked; re-run gws-guard auth)")
 	}
-	if tok.AccessToken != p.stored.Token.AccessToken {
+	changed := tok.AccessToken != p.stored.Token.AccessToken
+	if !p.verified || changed {
 		vctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		granted, aud, err := verifyTokenInfo(vctx, tok.AccessToken)
+		verify := p.verifyFn
+		if verify == nil {
+			verify = verifyTokenInfo
+		}
+		granted, aud, err := verify(vctx, tok.AccessToken)
 		if err != nil {
-			return nil, fmt.Errorf("verify refreshed token: %w", err)
+			return nil, fmt.Errorf("verify OAuth token: %w (re-run gws-guard auth if revoked)", err)
 		}
 		if p.clientID == "" || aud == "" || aud != p.clientID {
-			return nil, errors.New("refreshed OAuth token audience missing or mismatch")
+			return nil, errors.New("OAuth token audience missing or mismatch")
 		}
-		candidate := *p.stored
-		candidate.Token = tok
-		candidate.GrantedScopes = granted
-		candidate.ClientID = p.clientID
-		// M8: Persist BEFORE updating in-memory state so failed saves retry cleanly.
-		if err := p.store.Save(&candidate, p.requiredScopes, p.extraForbidden); err != nil {
-			return nil, err
+		if err := ValidateGrantedScopes(granted, p.requiredScopes, p.extraForbidden); err != nil {
+			return nil, fmt.Errorf("live OAuth token rejected: %w", err)
 		}
-		*p.stored = candidate
+		if changed {
+			candidate := *p.stored
+			candidate.Token = tok
+			candidate.GrantedScopes = granted
+			candidate.ClientID = p.clientID
+			// Persist BEFORE updating in-memory state so failed saves retry cleanly.
+			if err := p.store.Save(&candidate, p.requiredScopes, p.extraForbidden); err != nil {
+				return nil, err
+			}
+			*p.stored = candidate
+		}
+		p.verified = true
 	}
 	return tok, nil
 }
@@ -342,24 +389,33 @@ func RunPKCEAuthFlow(ctx context.Context, store *TokenStore, account, service, c
 	errCh := make(chan error, 1)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		// Ignore unrelated loopback requests with wrong/missing state (RFC 8252).
 		if r.URL.Query().Get("state") != state {
 			http.Error(w, "invalid OAuth state", http.StatusBadRequest)
-			errCh <- errors.New("OAuth state mismatch")
 			return
 		}
 		if e := r.URL.Query().Get("error"); e != "" {
 			http.Error(w, "authorization denied", http.StatusForbidden)
-			errCh <- fmt.Errorf("OAuth error: %s", e)
+			select {
+			case errCh <- fmt.Errorf("OAuth error: %s", StripInvisibleUnicode(e)):
+			default:
+			}
 			return
 		}
 		code := r.URL.Query().Get("code")
 		if code == "" {
 			http.Error(w, "missing code", http.StatusBadRequest)
-			errCh <- errors.New("missing OAuth code")
 			return
 		}
 		_, _ = w.Write([]byte("gws-guard: authorization received; you may close this tab.\n"))
-		codeCh <- code
+		select {
+		case codeCh <- code:
+		default:
+		}
 	})
 
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
@@ -409,7 +465,8 @@ func RunPKCEAuthFlow(ctx context.Context, store *TokenStore, account, service, c
 		return nil, ctx.Err()
 	}
 
-	tok, err := oauthCfg.Exchange(ctx, code, oauth2.SetAuthURLParam("code_verifier", verifier))
+	exchCtx := context.WithValue(ctx, oauth2.HTTPClient, newBoundedOAuthHTTPClient())
+	tok, err := oauthCfg.Exchange(exchCtx, code, oauth2.SetAuthURLParam("code_verifier", verifier))
 	if err != nil {
 		return nil, errors.New("OAuth code exchange failed")
 	}
@@ -441,9 +498,13 @@ func parseOAuthCallbackURL(rawURL, expectedState string) (string, error) {
 	if err != nil || u.RawQuery == "" {
 		return "", errors.New("expected full redirect URL containing query parameters")
 	}
+	host := strings.ToLower(u.Hostname())
+	if !strings.EqualFold(u.Scheme, "http") || (host != "127.0.0.1" && host != "localhost" && host != "::1") || u.Path != "/callback" {
+		return "", errors.New("callback URL must be a localhost /callback redirect")
+	}
 	q := u.Query()
 	if e := q.Get("error"); e != "" {
-		return "", fmt.Errorf("OAuth error: %s", e)
+		return "", fmt.Errorf("OAuth error: %s", StripInvisibleUnicode(e))
 	}
 	if q.Get("state") != expectedState {
 		return "", errors.New("OAuth state mismatch")
