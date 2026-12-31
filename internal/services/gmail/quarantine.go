@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/joaodrp/gws-guard/internal/core"
+	"golang.org/x/text/unicode/norm"
 )
 
 // MessageInput is the normalized, decoded email passed into the quarantine classifier.
@@ -28,17 +29,17 @@ type QuarantineDecision struct {
 	Reason      string // owner-only diagnostic; NEVER returned to the LLM
 }
 
-var defaultSensitiveDomains = map[string]bool{
-	"accounts.google.com":   true,
-	"appleid.apple.com":     true,
-	"id.apple.com":          true,
-	"account.microsoft.com": true,
-	"1password.com":         true,
-	"bitwarden.com":         true,
-	"auth0.com":             true,
-	"okta.com":              true,
-	"duo.com":               true,
-	"login.gov":             true,
+var defaultSensitiveDomainsList = []string{
+	"accounts.google.com",
+	"appleid.apple.com",
+	"id.apple.com",
+	"account.microsoft.com",
+	"1password.com",
+	"bitwarden.com",
+	"auth0.com",
+	"okta.com",
+	"duo.com",
+	"login.gov",
 }
 
 var defaultSensitiveLocalParts = []string{
@@ -53,55 +54,65 @@ var defaultSensitiveLocalParts = []string{
 }
 
 var (
-	// EN + PT 2FA / OTP / verification code patterns
+	// EN + PT 2FA / OTP / verification code patterns (evaluated on NFC-normalized text).
 	otpPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\b(one[- ]time (passcode|password|code|pin)|verification code|security code|login code|sign[- ]?in code|auth(entication)? code|2fa code|mfa code|two[- ]factor|confirmation code|passcode)\b`),
-		regexp.MustCompile(`(?i)\b(c[oó]digo de verifica[cç][aã]o|c[oó]digo de seguran[cç]a|c[oó]digo [uú]nico|c[oó]digo de acesso|c[oó]digo de in[ií]cio de sess[aã]o|autentica[cç][aã]o de dois fatores|palavra[- ]passe [uú]nica)\b`),
-		regexp.MustCompile(`(?i)\b(your|enter|use)\s+(the\s+)?(code|pin|otp)(\s+is)?\s*[:#]?\s*[A-Z0-9-]{4,10}\b`),
-		regexp.MustCompile(`(?i)\b(o seu|insira|utilize)\s+(o\s+)?c[oó]digo(\s+[eé])?\s*[:#]?\s*[A-Z0-9-]{4,10}\b`),
+		regexp.MustCompile(`(?i)\b(c[oó]digo de (verifica[cç][aã]o|seguran[cç]a|confirma[cç][aã]o|autentica[cç][aã]o|acesso|in[ií]cio de sess[aã]o)|c[oó]digo [uú]nico|c[oó]digo tempor[aá]rio|autentica[cç][aã]o de dois fatores|palavra[- ]passe [uú]nica)\b`),
+		// Require at least one digit in the candidate token to avoid false positives like "Your code looks good" or "Use code SPRING".
+		regexp.MustCompile(`(?i)\b(?:your|enter|use)\s+(?:the\s+)?(?:\d+-digit\s+)?(?:code|pin|otp)(?:\s+is)?\s*[:#]?\s*[A-Z0-9-]*\d[A-Z0-9-]{3,9}\b`),
+		regexp.MustCompile(`(?i)\b(?:otp|2fa|mfa|pin)\s*[:#-]\s*[A-Z0-9-]*\d[A-Z0-9-]{3,9}\b`),
+		regexp.MustCompile(`(?i)\b\d[\d-]{3,8}\s+is\s+your\s+(?:\d+-digit\s+)?(?:verification\s+|security\s+|login\s+|sign[- ]?in\s+|confirmation\s+|one[- ]time\s+)?(?:code|pin|otp)\b`),
+		regexp.MustCompile(`(?i)\b(?:(?:o\s+)?seu|insira|utilize|use|digite)\s+(?:o\s+)?c[oó]digo(?:\s+[eé])?\s*[:#]?\s*[A-Z0-9-]*\d[A-Z0-9-]{3,9}\b`),
+		regexp.MustCompile(`(?i)\bc[oó]digo\s*[:#-]\s*[A-Z0-9-]*\d[A-Z0-9-]{3,9}\b`),
 	}
 
-	// EN + PT password reset / account recovery / backup codes patterns
+	// EN + PT password reset / account recovery / backup codes patterns.
 	resetPatterns = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)\b(reset your password|password reset|forgot(ten)? your password|change your password|recover your account|account recovery|recovery code(s)?|backup code(s)?|set a new password)\b`),
-		regexp.MustCompile(`(?i)\b(redefinir (a sua )?(palavra[- ]passe|senha)|recupera[cç][aã]o de conta|recuperar (a sua )?conta|c[oó]digos? de recupera[cç][aã]o|alterar (a sua )?(palavra[- ]passe|senha)|esqueceu[- ]se da (palavra[- ]passe|senha))\b`),
+		regexp.MustCompile(`(?i)\b(reset your password|password reset|forgot(ten)? your password|change your password|temporary password|recover your account|account recovery|recovery code(s)?|backup code(s)?|set a new password)\b`),
+		regexp.MustCompile(`(?i)\b(redefinir (a sua )?(palavra[- ]passe|senha)|recupera[cç][aã]o de conta|recuperar (a sua )?conta|c[oó]digos? de (recupera[cç][aã]o|backup)|alterar (a sua )?(palavra[- ]passe|senha)|esqueceu(?:[- ]se)? (?:da|a sua|sua) (palavra[- ]passe|senha))\b`),
 	}
 
-	// EN + PT magic-link / one-time login / email verification patterns
+	// EN + PT magic-link / one-time login / email verification patterns.
 	magicLinkPatterns = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)\b(magic link|one[- ]time (sign[- ]?in|login) link|click (here|below) to (sign in|log in|reset|verify your email)|confirm your (email|sign[- ]?in|login))\b`),
-		regexp.MustCompile(`(?i)\b(link m[aá]gico|clique (aqui|abaixo) para (iniciar sess[aã]o|entrar|redefinir|confirmar)|confirmar o seu e-?mail|iniciar sess[aã]o sem palavra[- ]passe)\b`),
+		regexp.MustCompile(`(?i)\b(magic link|one[- ]time (?:sign[- ]?in |login )?link|sign[- ]?in link|click (here|below) to (sign in|log in|reset|verify your email)|confirm your (email|sign[- ]?in|login)|verify your account)\b`),
+		regexp.MustCompile(`(?i)\b(link m[aá]gico|clique (aqui|abaixo) para (iniciar sess[aã]o|entrar|redefinir|confirmar)|confirm(?:ar|e) (?:o )?seu e-?mail|iniciar sess[aã]o sem palavra[- ]passe)\b`),
 	}
 
-	// EN + PT security / new sign-in alert patterns
+	// EN + PT security / new sign-in alert patterns.
 	securityAlertPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\b(new sign[- ]?in (from|on|detected)|new login (from|on|detected)|unusual sign[- ]?in|suspicious (sign[- ]?in|login|activity)|security alert|device added to your account)\b`),
-		regexp.MustCompile(`(?i)\b(novo in[ií]cio de sess[aã]o|alerta de seguran[cç]a|atividade suspeita na sua conta|novo dispositivo)\b`),
+		regexp.MustCompile(`(?i)\b(novo in[ií]cio de sess[aã]o|alerta de seguran[cç]a|atividade suspeita na sua conta|acesso suspeito|novo dispositivo)\b`),
 	}
 
-	// Auth URL path markers (inspected BEFORE URL scrubbing)
-	authURLPathRe  = regexp.MustCompile(`(?i)/(reset[-_]?password|password[-_]?reset|forgot[-_]?password|magic[-_]?link|verify[-_]?email|confirm[-_]?login|auth/callback|one[-_]?time|otp|mfa|2fa|recover)`)
-	authURLParamRe = regexp.MustCompile(`(?i)(^|&)(token|code|otp|reset|magic|verify|sig|signature|auth|nonce|secret)=`)
+	// Auth URL path and parameter markers (inspected BEFORE URL scrubbing).
+	authURLPathRe       = regexp.MustCompile(`(?i)/(reset[-_]?password|password[-_]?reset|forgot[-_]?password|magic[-_]?link|verify[-_]?email|confirm[-_]?login|auth/callback|one[-_]?time|otp|mfa|2fa|recover)(/[^/\s]+)?`)
+	authURLSoftPathRe   = regexp.MustCompile(`(?i)/(auth|login|signin|sign-in|verify|confirm|reset|action|__/auth/action)\b`)
+	authURLParamRe      = regexp.MustCompile(`(?i)(^|[&#?])(token|code|otp|oobcode|reset|magic|magic_link_token|verify|sig|signature|auth|nonce|secret)=`)
+	rawURLScanRe        = regexp.MustCompile(`(?i)https?://[^\s<>"'\]]+`)
 
-	// Blocked search query terms (anti-oracle defense)
+	// Blocked search query terms (anti-oracle defense).
 	blockedQueryPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\b(2fa|mfa|otp|passcode|magic link|password reset|reset password|verification code|security code|login code|recovery code|backup codes)\b`),
-		regexp.MustCompile(`(?i)\b(c[oó]digo de verifica[cç][aã]o|c[oó]digo de seguran[cç]a|redefinir|recupera[cç][aã]o|palavra[- ]passe)\b`),
-		regexp.MustCompile(`(?i)(^|\s)in:(drafts|spam|trash)\b`),
-		regexp.MustCompile(`(?i)(^|\s)label:no-llm\b`),
+		regexp.MustCompile(`(?i)\b(c[oó]digo de verifica[cç][aã]o|c[oó]digo de seguran[cç]a|c[oó]digo de autentica[cç][aã]o|redefinir|recupera[cç][aã]o|palavra[- ]passe)\b`),
+		regexp.MustCompile(`(?i)(^|[\s({-])in:(drafts|spam|trash)\b`),
 	}
 )
 
 // IsBlockedSearchQuery returns true if a model-supplied search query attempts
 // to probe auth/OTP/reset messages or excluded folders/labels.
-func IsBlockedSearchQuery(q string) bool {
-	q = core.StripInvisibleUnicode(q)
+func IsBlockedSearchQuery(q string, excludeLabel ...string) bool {
+	q = norm.NFC.String(core.StripInvisibleUnicode(q))
 	for _, re := range blockedQueryPatterns {
 		if re.MatchString(q) {
 			return true
 		}
 	}
-	return false
+	lbl := "No-LLM"
+	if len(excludeLabel) > 0 && strings.TrimSpace(excludeLabel[0]) != "" {
+		lbl = strings.TrimSpace(excludeLabel[0])
+	}
+	lblRe := regexp.MustCompile(`(?i)(^|[\s({-])label:` + `"?` + regexp.QuoteMeta(lbl) + `"?(\b|[\s)}])`)
+	return lblRe.MatchString(q)
 }
 
 // Classify evaluates a message through Layer 0 (labels & sender/domain policy)
@@ -117,8 +128,16 @@ func Classify(msg MessageInput, policy *core.GmailPolicy, excludeLabelID string)
 		}
 	}
 
-	// Layer 0b: Sender / domain denylist.
-	senderAddr, senderDomain := parseSender(msg.From)
+	// Layer 0b: Sender / domain policy (strict allowlist + unconditional denylist).
+	senderAddr, senderDomain, parseOK := parseSender(msg.From)
+	if strings.TrimSpace(msg.From) != "" && !parseOK {
+		return QuarantineDecision{Quarantined: true, Reason: "malformed_sender"}
+	}
+	if len(policy.AllowedDomains) > 0 {
+		if !parseOK || senderDomain == "" || !domainInList(senderDomain, policy.AllowedDomains) {
+			return QuarantineDecision{Quarantined: true, Reason: "domain_not_allowed"}
+		}
+	}
 	if senderAddr != "" {
 		for _, bs := range policy.BlockedSenders {
 			if strings.EqualFold(strings.TrimSpace(bs), senderAddr) {
@@ -132,10 +151,8 @@ func Classify(msg MessageInput, policy *core.GmailPolicy, excludeLabelID string)
 		}
 	}
 	if senderDomain != "" {
-		if !domainInList(senderDomain, policy.AllowedDomains) {
-			if defaultSensitiveDomains[senderDomain] || domainInList(senderDomain, policy.BlockedDomains) {
-				return QuarantineDecision{Quarantined: true, Reason: "blocked_domain"}
-			}
+		if domainInList(senderDomain, defaultSensitiveDomainsList) || domainInList(senderDomain, policy.BlockedDomains) {
+			return QuarantineDecision{Quarantined: true, Reason: "blocked_domain"}
 		}
 	}
 
@@ -152,13 +169,13 @@ func Classify(msg MessageInput, policy *core.GmailPolicy, excludeLabelID string)
 		return d
 	}
 
-	// Inspect raw hrefs (from HTML) and inline URLs for auth/reset/magic-link tokens.
+	// Inspect raw hrefs (from HTML) and inline URLs across all returned text fields.
 	for _, rawURL := range hrefs {
 		if isAuthURL(rawURL) {
 			return QuarantineDecision{Quarantined: true, Reason: "auth_url"}
 		}
 	}
-	if hasAuthURLInText(msg.PlainBody) {
+	if hasAuthURLInText(combined) {
 		return QuarantineDecision{Quarantined: true, Reason: "auth_url"}
 	}
 
@@ -166,9 +183,9 @@ func Classify(msg MessageInput, policy *core.GmailPolicy, excludeLabelID string)
 }
 
 // ClassifyText runs Layer 1 auth/OTP/reset/magic-link/security-alert checks on
-// arbitrary text (also reused for extracted attachment text!).
+// arbitrary text (also reused for extracted attachment text and drafts).
 func ClassifyText(text string) QuarantineDecision {
-	text = core.StripInvisibleUnicode(text)
+	text = norm.NFC.String(core.StripInvisibleUnicode(text))
 	for _, re := range otpPatterns {
 		if re.MatchString(text) {
 			return QuarantineDecision{Quarantined: true, Reason: "otp_2fa"}
@@ -192,10 +209,20 @@ func ClassifyText(text string) QuarantineDecision {
 	return QuarantineDecision{Quarantined: false}
 }
 
-var rawURLScanRe = regexp.MustCompile(`https?://[^\s<>"'\)\]]+`)
+const maxURLsPerMessageScan = 2000
+
+// HasAuthURLInText reports whether text contains an authentication/reset/magic-link URL.
+func HasAuthURLInText(s string) bool {
+	return hasAuthURLInText(s)
+}
 
 func hasAuthURLInText(s string) bool {
-	for _, m := range rawURLScanRe.FindAllString(s, 32) {
+	matches := rawURLScanRe.FindAllString(s, maxURLsPerMessageScan+1)
+	if len(matches) > maxURLsPerMessageScan {
+		// Fail closed on link-flooded payloads attempting to hide an auth URL past a scan cap.
+		return true
+	}
+	for _, m := range matches {
 		if isAuthURL(m) {
 			return true
 		}
@@ -204,33 +231,42 @@ func hasAuthURLInText(s string) bool {
 }
 
 func isAuthURL(raw string) bool {
-	u, err := url.Parse(strings.TrimRight(raw, ".,;:!?"))
+	trimmed := strings.TrimRight(raw, ".,;:!?")
+	for strings.HasSuffix(trimmed, ")") && strings.Count(trimmed, ")") > strings.Count(trimmed, "(") {
+		trimmed = trimmed[:len(trimmed)-1]
+	}
+	u, err := url.Parse(trimmed)
 	if err != nil {
 		return false
 	}
-	if authURLPathRe.MatchString(u.Path) && (u.RawQuery != "" || len(u.Path) > 28) {
-		return true
+	if m := authURLPathRe.FindStringSubmatch(u.Path); len(m) > 0 {
+		// Trigger on query, fragment, trailing token segment (e.g. /otp/482910), or long path.
+		if u.RawQuery != "" || u.Fragment != "" || (len(m) > 2 && m[2] != "") || len(u.Path) > 24 {
+			return true
+		}
 	}
-	if authURLPathRe.MatchString(u.Path) && authURLParamRe.MatchString(u.RawQuery) {
+	if authURLSoftPathRe.MatchString(u.Path) && (authURLParamRe.MatchString(u.RawQuery) || authURLParamRe.MatchString(u.Fragment)) {
 		return true
 	}
 	return false
 }
 
-func parseSender(from string) (addr, domain string) {
+func parseSender(from string) (addr, domain string, ok bool) {
 	from = strings.TrimSpace(from)
 	if from == "" {
-		return "", ""
+		return "", "", true
 	}
-	if parsed, err := mail.ParseAddress(from); err == nil {
-		addr = strings.ToLower(strings.TrimSpace(parsed.Address))
-	} else {
-		addr = strings.ToLower(from)
+	parsed, err := mail.ParseAddress(from)
+	if err != nil {
+		return "", "", false
 	}
-	if idx := strings.LastIndex(addr, "@"); idx >= 0 && idx+1 < len(addr) {
-		domain = addr[idx+1:]
+	addr = strings.ToLower(strings.TrimSpace(parsed.Address))
+	idx := strings.LastIndex(addr, "@")
+	if idx <= 0 || idx+1 >= len(addr) {
+		return "", "", false
 	}
-	return addr, domain
+	domain = addr[idx+1:]
+	return addr, domain, true
 }
 
 func domainInList(domain string, list []string) bool {

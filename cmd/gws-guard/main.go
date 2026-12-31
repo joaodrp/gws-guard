@@ -348,30 +348,35 @@ func newApproveCmd(opts *globalOpts) *cobra.Command {
 			stOut := newStyler(cmd.OutOrStdout())
 			promptFn := func(p core.ElicitationPrompt) (string, bool, error) {
 				errW := cmd.ErrOrStderr()
+				safeTool := core.StripInvisibleUnicode(p.Tool)
+				safeMsg := core.StripInvisibleUnicode(p.Message)
+				safeQuestion := core.StripInvisibleUnicode(p.Question)
 				fmt.Fprintf(errW, "\n%s %s\n",
 					stErr.boldCyan("Google Workspace MCP Approval"),
-					stErr.dim(fmt.Sprintf("(%s/%s: %s)", opts.account, service, p.Tool)),
+					stErr.dim(fmt.Sprintf("(%s/%s: %s)", opts.account, service, safeTool)),
 				)
-				if p.Message != "" {
-					fmt.Fprintf(errW, "%s\n\n", stErr.formatPromptMarkdown(p.Message))
+				if safeMsg != "" {
+					fmt.Fprintf(errW, "%s\n\n", stErr.formatPromptMarkdown(safeMsg))
 				}
-				if p.Question != "" {
-					fmt.Fprintf(errW, "%s\n", stErr.bold(p.Question))
+				if safeQuestion != "" {
+					fmt.Fprintf(errW, "%s\n", stErr.bold(safeQuestion))
 				}
 				for i, lbl := range p.Labels {
 					num := fmt.Sprintf("[%d]", i+1)
 					val := p.Values[i]
+					safeLbl := core.StripInvisibleUnicode(lbl)
+					safeVal := core.StripInvisibleUnicode(val)
 					if val == "ALLOW_TOOL_ALWAYS" {
 						fmt.Fprintf(errW, "  %s %s %s\n",
 							stErr.boldGreen(num),
-							stErr.bold(lbl),
-							stErr.green("("+val+" - recommended)"),
+							stErr.bold(safeLbl),
+							stErr.green("("+safeVal+" - recommended)"),
 						)
 					} else {
 						fmt.Fprintf(errW, "  %s %s %s\n",
 							stErr.cyan(num),
-							lbl,
-							stErr.dim("("+val+")"),
+							safeLbl,
+							stErr.dim("("+safeVal+")"),
 						)
 					}
 				}

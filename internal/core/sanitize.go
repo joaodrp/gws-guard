@@ -10,9 +10,11 @@ import (
 )
 
 var (
-	urlRe          = regexp.MustCompile(`https?://[^\s<>"'\)\]]+`)
-	hiddenStyleRe  = regexp.MustCompile(`(?i)(display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(\.0+)?\b|font-size\s*:\s*0(px|pt|em|rem|%)?\b)`)
-	highEntropyRe  = regexp.MustCompile(`^[A-Za-z0-9._~-]{20,}$`)
+	urlRe           = regexp.MustCompile(`(?i)https?://[^\s<>"'\]]+`)
+	hiddenStyleRe   = regexp.MustCompile(`(?i)(display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(\.0+\d*)?\b|font-size\s*:\s*0(\.0+)?\s*(px|pt|em|rem|%)?\b|color\s*:\s*transparent\b)`)
+	zeroHeightRe    = regexp.MustCompile(`(?i)(?:^|;)\s*(?:max-)?height\s*:\s*0(\.0+)?\s*(px|pt|em|rem|%)?\s*(?:;|$)`)
+	overflowHideRe  = regexp.MustCompile(`(?i)(?:^|;)\s*overflow(?:-[xy])?\s*:\s*hidden\s*(?:;|$)`)
+	highEntropyRe   = regexp.MustCompile(`^[A-Za-z0-9._~-]{20,}$`)
 	multiBlankRe   = regexp.MustCompile(`\n{3,}`)
 	multiSpaceRe   = regexp.MustCompile(`[ \t]{2,}`)
 	apiKeyPatterns = []*regexp.Regexp{
@@ -40,7 +42,11 @@ func StripInvisibleUnicode(s string) string {
 			continue
 		case r == 0xFEFF || r == 0x00AD:
 			continue
+		case r >= 0xFE00 && r <= 0xFE0F:
+			continue
 		case r >= 0xE0000 && r <= 0xE007F:
+			continue
+		case r >= 0xE0100 && r <= 0xE01EF:
 			continue
 		case r == '\r':
 			continue
@@ -81,7 +87,7 @@ func HTMLToPlainText(rawHTML string) (plain string, hrefs []string) {
 				if k == "hidden" || (k == "aria-hidden" && strings.EqualFold(attr.Val, "true")) {
 					hidden = true
 				}
-				if k == "style" && hiddenStyleRe.MatchString(attr.Val) {
+				if k == "style" && isHiddenStyle(attr.Val) {
 					hidden = true
 				}
 			}
@@ -117,19 +123,49 @@ func isBlockTag(tag string) bool {
 	return false
 }
 
+func isHiddenStyle(style string) bool {
+	if hiddenStyleRe.MatchString(style) {
+		return true
+	}
+	return zeroHeightRe.MatchString(style) && overflowHideRe.MatchString(style)
+}
+
+// trimTrailingURLDelim trims sentence punctuation and unmatched closing parens
+// from a regex-matched URL so embedded parens (e.g. Wikipedia links) keep their
+// full path and query/fragment still get stripped.
+func trimTrailingURLDelim(raw string) (trimmed, suffix string) {
+	end := len(raw)
+	for end > 0 {
+		ch := raw[end-1]
+		switch ch {
+		case '.', ',', ';', ':', '!', '?':
+			end--
+		case ')':
+			if strings.Count(raw[:end], ")") > strings.Count(raw[:end], "(") {
+				end--
+			} else {
+				return raw[:end], raw[end:]
+			}
+		default:
+			return raw[:end], raw[end:]
+		}
+	}
+	return raw[:end], raw[end:]
+}
+
 // ScrubURLs rewrites HTTP(S) URLs to `scheme://host/path`, stripping all query
 // parameters and fragments and redacting high-entropy path segments (common in
-// magic-link and password-reset URLs).
+// magic-link and password-reset URLs). Uses EscapedPath so percent-encoded
+// control characters (e.g. %1b) are never decoded into terminal escapes.
 func ScrubURLs(s string) string {
 	return urlRe.ReplaceAllStringFunc(s, func(raw string) string {
-		trimmed := strings.TrimRight(raw, ".,;:!?")
-		suffix := raw[len(trimmed):]
+		trimmed, suffix := trimTrailingURLDelim(raw)
 		u, err := url.Parse(trimmed)
 		if err != nil || u.Host == "" {
 			return "[URL_REDACTED]" + suffix
 		}
-		cleanPath := scrubPathSegments(u.Path)
-		rebuilt := u.Scheme + "://" + u.Host + cleanPath
+		cleanPath := scrubPathSegments(u.EscapedPath())
+		rebuilt := strings.ToLower(u.Scheme) + "://" + u.Host + cleanPath
 		if u.RawQuery != "" || u.Fragment != "" {
 			rebuilt += " [PARAMS_REDACTED]"
 		}
@@ -228,10 +264,11 @@ func luhnValid(digits string) bool {
 	return sum%10 == 0
 }
 
-// SanitizeText runs the full text sanitization pipeline (invisible Unicode -> URL scrub -> secret mask).
+// SanitizeText runs the full text sanitization pipeline (invisible Unicode -> URL scrub -> secret mask -> final control strip).
 func SanitizeText(s string) string {
 	s = StripInvisibleUnicode(s)
 	s = ScrubURLs(s)
 	s = MaskSecrets(s)
+	s = StripInvisibleUnicode(s)
 	return strings.TrimSpace(s)
 }

@@ -13,6 +13,7 @@ import (
 	"image/png"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -58,11 +59,22 @@ var allowedExtKind = map[string]string{
 const (
 	maxExtractedTextChars = 64 * 1024
 	maxImageDimension     = 4096
+	maxEncodedImageBytes  = 4 * 1024 * 1024 // Stays safely under MCP 16 MiB frame limit after base64 + structured duplication
 	extractTimeout        = 15 * time.Second
 )
 
-// extractSem bounds concurrent PDF/Office extractions (M4).
+// extractSem bounds concurrent attachment fetches and PDF/Office extractions.
 var extractSem = make(chan struct{}, 4)
+
+// AcquireExtractSlot acquires one extraction concurrency slot before downloading attachment bytes.
+func AcquireExtractSlot(ctx context.Context) (func(), error) {
+	select {
+	case extractSem <- struct{}{}:
+		return func() { <-extractSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
 
 // IsAllowedAttachment checks filename extension, MIME type, and image policy.
 func IsAllowedAttachment(filename, mimeType string, allowImages bool) (string, bool) {
@@ -105,16 +117,21 @@ func isCompatibleMIME(kind, mt string) bool {
 // For documents, runs Layer 1 quarantine + Layer 2 sanitization on extracted text.
 // For images (only when explicitly enabled), sniffs magic bytes, decodes, bounds dimensions, and re-encodes as PNG.
 func ProcessAttachment(ctx context.Context, filename, mimeType string, raw []byte, allowImages bool) (*AttachmentContent, QuarantineDecision, error) {
+	release, err := AcquireExtractSlot(ctx)
+	if err != nil {
+		return nil, QuarantineDecision{}, err
+	}
+	defer release()
+	return processAttachmentLocked(ctx, filename, mimeType, raw, allowImages)
+}
+
+func processAttachmentLocked(ctx context.Context, filename, mimeType string, raw []byte, allowImages bool) (*AttachmentContent, QuarantineDecision, error) {
 	kind, ok := IsAllowedAttachment(filename, mimeType, allowImages)
 	if !ok {
 		return nil, QuarantineDecision{}, fmt.Errorf("attachment type not allowed: %s (%s)", filename, mimeType)
 	}
-
-	select {
-	case extractSem <- struct{}{}:
-		defer func() { <-extractSem }()
-	case <-ctx.Done():
-		return nil, QuarantineDecision{}, ctx.Err()
+	if qd := ClassifyText(filename); qd.Quarantined {
+		return nil, qd, nil
 	}
 
 	if kind == "image" {
@@ -122,8 +139,11 @@ func ProcessAttachment(ctx context.Context, filename, mimeType string, raw []byt
 		if err != nil {
 			return nil, QuarantineDecision{}, err
 		}
+		if len(reencoded) > maxEncodedImageBytes {
+			return nil, QuarantineDecision{}, fmt.Errorf("re-encoded image exceeds safe transport limit (%d bytes)", maxEncodedImageBytes)
+		}
 		return &AttachmentContent{
-			Filename: filename,
+			Filename: core.SanitizeText(filename),
 			MimeType: "image/png",
 			Kind:     "image_base64",
 			ImageB64: base64.StdEncoding.EncodeToString(reencoded),
@@ -155,20 +175,30 @@ func ProcessAttachment(ctx context.Context, filename, mimeType string, raw []byt
 	if qd := ClassifyText(extracted); qd.Quarantined {
 		return nil, qd, nil
 	}
+	if hasAuthURLInText(extracted) {
+		return nil, QuarantineDecision{Quarantined: true, Reason: "auth_url"}, nil
+	}
 
 	clean := core.SanitizeText(extracted)
-	truncated := false
-	if len(clean) > maxExtractedTextChars {
-		clean = clean[:maxExtractedTextChars]
-		truncated = true
-	}
+	clean, truncated := truncateUTF8(clean, maxExtractedTextChars)
 	return &AttachmentContent{
-		Filename:  filename,
-		MimeType:  mimeType,
+		Filename:  core.SanitizeText(filename),
+		MimeType:  core.StripInvisibleUnicode(mimeType),
 		Kind:      "text",
 		Text:      clean,
 		Truncated: truncated,
 	}, QuarantineDecision{}, nil
+}
+
+func truncateUTF8(s string, maxBytes int) (string, bool) {
+	if len(s) <= maxBytes {
+		return s, false
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n], true
 }
 
 func sanitizeImage(raw []byte) ([]byte, error) {
@@ -202,6 +232,8 @@ func extractPDFText(ctx context.Context, raw []byte) (string, error) {
 	tctx, cancel := context.WithTimeout(ctx, extractTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(tctx, bin, "-enc", "UTF-8", "-", "-")
+	// Minimal environment so daemon env vars / OAuth client secrets are never inherited.
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C.UTF-8"}
 	cmd.Stdin = bytes.NewReader(raw)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -252,12 +284,17 @@ func extractOOXMLText(raw []byte, targetEntry string) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			if cd, ok := tok.(xml.CharData); ok {
-				s := strings.TrimSpace(string(cd))
-				if s != "" {
-					b.WriteString(s)
-					b.WriteByte(' ')
+			switch t := tok.(type) {
+			case xml.EndElement:
+				// Emit paragraph/cell boundaries cleanly without splitting inline Word <w:r> runs.
+				switch t.Name.Local {
+				case "p", "si", "tr", "br":
+					b.WriteByte('\n')
+				case "tc", "tab":
+					b.WriteByte('\t')
 				}
+			case xml.CharData:
+				b.Write(t)
 			}
 		}
 		return b.String(), nil

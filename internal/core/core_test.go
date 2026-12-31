@@ -458,3 +458,18 @@ func TestAuditLoggerPreservesUIDZero(t *testing.T) {
 		t.Fatalf("expected peer_uid:0 in audit log, got %q", string(raw))
 	}
 }
+
+func TestSanitizeBlocksEncodedTerminalEscapesAndUppercaseURLs(t *testing.T) {
+	// Percent-encoded ESC (%1b) in URL path must NEVER decode into raw \x1b.
+	got := SanitizeText("Click https://evil.example/%1b%5b31mPWNED?token=secret and HTTPS://EXAMPLE.COM/path_(a)?k=v")
+	if strings.ContainsRune(got, '\x1b') {
+		t.Fatalf("percent-encoded ESC survived SanitizeText: %q", got)
+	}
+	if strings.Contains(got, "secret") || strings.Contains(got, "k=v") {
+		t.Fatalf("URL query parameters leaked: %q", got)
+	}
+	plain, _ := HTMLToPlainText(`<p>Visible</p><span style="color:transparent">SECRET</span><div style="height:0;overflow:hidden">HIDDEN</div>`)
+	if strings.Contains(plain, "SECRET") || strings.Contains(plain, "HIDDEN") || !strings.Contains(plain, "Visible") {
+		t.Fatalf("hidden HTML leaked: %q", plain)
+	}
+}

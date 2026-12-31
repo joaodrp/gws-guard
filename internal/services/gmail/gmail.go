@@ -264,7 +264,7 @@ func (g *Guard) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in Sea
 		g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_search", Outcome: "rate_limited"})
 		return nil, SearchOut{}, errors.New("search rate limit exceeded; try again shortly")
 	}
-	if IsBlockedSearchQuery(in.Query) {
+	if IsBlockedSearchQuery(in.Query, pol.ExcludeLabel) {
 		g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_search", Outcome: "blocked", Reason: "blocked_query_terms"})
 		return nil, SearchOut{Messages: []SearchHit{}}, nil
 	}
@@ -476,6 +476,12 @@ func (g *Guard) handleGetAttachment(ctx context.Context, _ *mcp.CallToolRequest,
 		return nil, AttachmentContent{}, errors.New("attachment file type is not allowed")
 	}
 
+	release, err := AcquireExtractSlot(ctx)
+	if err != nil {
+		return nil, AttachmentContent{}, err
+	}
+	defer release()
+
 	fetchID := meta.UpstreamID
 	if fetchID == "" {
 		fetchID = meta.AttachmentID
@@ -484,7 +490,7 @@ func (g *Guard) handleGetAttachment(ctx context.Context, _ *mcp.CallToolRequest,
 	if err != nil {
 		return nil, AttachmentContent{}, errors.New("failed to fetch attachment")
 	}
-	processed, qd, err := ProcessAttachment(ctx, meta.Filename, meta.MimeType, bytesData, pol.AllowImageAttachments)
+	processed, qd, err := processAttachmentLocked(ctx, meta.Filename, meta.MimeType, bytesData, pol.AllowImageAttachments)
 	if err != nil {
 		return nil, AttachmentContent{}, err
 	}
