@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Re-render docs/assets/social-preview.png from social-preview.html and stamp its SHA-256.
+set -euo pipefail
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+ASSETS="$ROOT/docs/assets"
+HTML="$ASSETS/social-preview.html"
+PNG="$ASSETS/social-preview.png"
+STAMP="$ASSETS/social-preview.sha256"
+
+BROWSER="${BROWSER_BIN:-}"
+if [[ -z $BROWSER ]]; then
+  for cand in chromium chromium-browser google-chrome; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      BROWSER="$cand"
+      break
+    fi
+  done
+fi
+if [[ -z $BROWSER ]]; then
+  echo "render-assets: chromium/google-chrome not found on PATH" >&2
+  exit 1
+fi
+
+"$BROWSER" --headless=new --disable-gpu --window-size=1280,640 --hide-scrollbars \
+  --screenshot="$PNG" "file://$HTML"
+sha256sum "$HTML" | awk '{print $1}' > "$STAMP"
+echo "Rendered $PNG and updated $STAMP"
