@@ -9,7 +9,7 @@
 [![Go](https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white)](go.mod)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Security proxy for [Google's official Workspace MCP servers](https://developers.google.com/workspace/guides/configure-mcp-servers): give AI agents Workspace access without exposing 2FA codes, password resets, or send/delete permissions.
+Security proxy in front of [Google's official Workspace MCP servers](https://developers.google.com/workspace/guides/configure-mcp-servers) for AI agents.
 
 </div>
 
