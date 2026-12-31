@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -120,6 +122,7 @@ func newRootCmd(opts *globalOpts) *cobra.Command {
 		newGmailCmd(opts),
 		newCalendarCmd(opts),
 		newAuthCmd(opts),
+		newApproveCmd(opts),
 		newDoctorCmd(opts),
 		newVersionCmd(opts),
 	)
@@ -285,6 +288,183 @@ func newAuthCmd(opts *globalOpts) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&service, "service", "", "Service to authorize: gmail or calendar")
 	cmd.Flags().BoolVar(&clientSecretStdin, "client-secret-stdin", false, "Read OAuth client secret from stdin and store it in the OS keychain")
+	return cmd
+}
+
+func newApproveCmd(opts *globalOpts) *cobra.Command {
+	var service string
+	cmd := &cobra.Command{
+		Use:   "approve",
+		Short: "Complete Google Workspace MCP one-time interactive tool approvals (form elicitation)",
+		Example: "  gws-guard approve --account business --service gmail\n" +
+			"  gws-guard approve --account business --service calendar",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if opts.account == "" || service == "" {
+				return &cliError{
+					Code:     "INVALID_USAGE",
+					ExitCode: exitUsage,
+					Message:  "--account and --service (gmail|calendar) are required",
+					Run:      "gws-guard approve --account <name> --service gmail",
+				}
+			}
+			inFile, ok := cmd.InOrStdin().(*os.File)
+			if !ok || !term.IsTerminal(int(inFile.Fd())) {
+				return &cliError{
+					Code:     "INVALID_USAGE",
+					ExitCode: exitUsage,
+					Message:  "gws-guard approve requires an interactive terminal (human approval cannot be automated)",
+				}
+			}
+			cfg, err := core.LoadConfig(opts.configPath)
+			if err != nil {
+				return err
+			}
+			acc, ok := cfg.Accounts[opts.account]
+			if !ok {
+				return &cliError{Code: "NOT_FOUND", ExitCode: exitNotFound, Message: fmt.Sprintf("account %q not found in config", opts.account)}
+			}
+			store := core.NewTokenStoreWithMode(cfg.DataDir, cfg.TokenStore)
+			scanner := bufio.NewScanner(inFile)
+			promptFn := func(p core.ElicitationPrompt) (string, bool, error) {
+				errW := cmd.ErrOrStderr()
+				fmt.Fprintf(errW, "\n--- Google Workspace MCP Approval (%s/%s: %s) ---\n", opts.account, service, p.Tool)
+				if p.Message != "" {
+					fmt.Fprintf(errW, "%s\n\n", p.Message)
+				}
+				if p.Question != "" {
+					fmt.Fprintf(errW, "%s\n", p.Question)
+				}
+				for i, lbl := range p.Labels {
+					fmt.Fprintf(errW, "  [%d] %s (%s)\n", i+1, lbl, p.Values[i])
+				}
+				for {
+					fmt.Fprintf(errW, "Select 1-%d (or 'q' to decline): ", len(p.Values))
+					if !scanner.Scan() {
+						return "", false, nil
+					}
+					ans := strings.TrimSpace(scanner.Text())
+					if ans == "" || strings.EqualFold(ans, "q") {
+						return "", false, nil
+					}
+					idx, perr := strconv.Atoi(ans)
+					if perr == nil && idx >= 1 && idx <= len(p.Values) {
+						return p.Values[idx-1], true, nil
+					}
+					fmt.Fprintf(errW, "Invalid choice %q.\n", ans)
+				}
+			}
+
+			ctx, cancel := withTimeout(cmd.Context(), &globalOpts{timeout: 5 * time.Minute})
+			defer cancel()
+
+			switch service {
+			case "gmail":
+				if acc.Gmail == nil || !acc.Gmail.Enabled {
+					return fmt.Errorf("gmail is not enabled for account %q", opts.account)
+				}
+				req := gmail.RequiredScopes(acc.Gmail)
+				oauthCfg := &oauth2.Config{
+					ClientID:     acc.Gmail.ClientID,
+					ClientSecret: store.ResolveClientSecret(opts.account, "gmail", acc.Gmail.ClientSecretEnv),
+					Endpoint:     google.Endpoint,
+					Scopes:       req,
+				}
+				ts, err := store.TokenSource(ctx, oauthCfg, opts.account, "gmail", req, nil)
+				if err != nil {
+					return &cliError{Code: "AUTH_REQUIRED", ExitCode: exitAuth, Message: err.Error(), Run: fmt.Sprintf("gws-guard auth --account %s --service gmail", opts.account)}
+				}
+				hc := core.NewJailedHTTPClient(core.DefaultApproveRules("gmailmcp.googleapis.com"), ts)
+				endpoint := "https://gmailmcp.googleapis.com/mcp/v1"
+
+				res, prompted, err := core.CallToolWithElicitation(ctx, hc, endpoint, version, "search_threads", map[string]any{"query": "in:inbox", "pageSize": 1}, promptFn)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "OK\t%s/gmail\tsearch_threads (prompted=%t)\n", opts.account, prompted)
+
+				if arr, _ := res["threads"].([]any); len(arr) > 0 {
+					if m, _ := arr[0].(map[string]any); m != nil {
+						tid, _ := m["id"].(string)
+						if tid == "" {
+							tid, _ = m["threadId"].(string)
+						}
+						if tid != "" {
+							thRes, thP, err := core.CallToolWithElicitation(ctx, hc, endpoint, version, "get_thread", map[string]any{"threadId": tid, "messageFormat": "FULL_CONTENT"}, promptFn)
+							if err != nil {
+								return err
+							}
+							fmt.Fprintf(cmd.OutOrStdout(), "OK\t%s/gmail\tget_thread (prompted=%t)\n", opts.account, thP)
+							if msgs, _ := thRes["messages"].([]any); len(msgs) > 0 {
+								if mm, _ := msgs[0].(map[string]any); mm != nil {
+									mid, _ := mm["id"].(string)
+									if mid == "" {
+										mid, _ = mm["messageId"].(string)
+									}
+									if mid != "" {
+										_, mP, err := core.CallToolWithElicitation(ctx, hc, endpoint, version, "get_message", map[string]any{"messageId": mid, "messageFormat": "FULL_CONTENT"}, promptFn)
+										if err != nil {
+											return err
+										}
+										fmt.Fprintf(cmd.OutOrStdout(), "OK\t%s/gmail\tget_message (prompted=%t)\n", opts.account, mP)
+									}
+								}
+							}
+						}
+					}
+				}
+			case "calendar":
+				if acc.Calendar == nil || !acc.Calendar.Enabled {
+					return fmt.Errorf("calendar is not enabled for account %q", opts.account)
+				}
+				req := calendar.RequiredScopes(acc.Calendar)
+				oauthCfg := &oauth2.Config{
+					ClientID:     acc.Calendar.ClientID,
+					ClientSecret: store.ResolveClientSecret(opts.account, "calendar", acc.Calendar.ClientSecretEnv),
+					Endpoint:     google.Endpoint,
+					Scopes:       req,
+				}
+				ts, err := store.TokenSource(ctx, oauthCfg, opts.account, "calendar", req, nil)
+				if err != nil {
+					return &cliError{Code: "AUTH_REQUIRED", ExitCode: exitAuth, Message: err.Error(), Run: fmt.Sprintf("gws-guard auth --account %s --service calendar", opts.account)}
+				}
+				hc := core.NewJailedHTTPClient(core.DefaultApproveRules("calendarmcp.googleapis.com"), ts)
+				endpoint := "https://calendarmcp.googleapis.com/mcp/v1"
+
+				_, calP, err := core.CallToolWithElicitation(ctx, hc, endpoint, version, "list_calendars", map[string]any{}, promptFn)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "OK\t%s/calendar\tlist_calendars (prompted=%t)\n", opts.account, calP)
+
+				evRes, evP, err := core.CallToolWithElicitation(ctx, hc, endpoint, version, "list_events", map[string]any{"calendarId": "primary", "pageSize": 1}, promptFn)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "OK\t%s/calendar\tlist_events (prompted=%t)\n", opts.account, evP)
+				if evs, _ := evRes["events"].([]any); len(evs) > 0 {
+					if em, _ := evs[0].(map[string]any); em != nil {
+						eid, _ := em["id"].(string)
+						if eid == "" {
+							eid, _ = em["eventId"].(string)
+						}
+						if eid != "" {
+							_, geP, err := core.CallToolWithElicitation(ctx, hc, endpoint, version, "get_event", map[string]any{"calendarId": "primary", "eventId": eid}, promptFn)
+							if err != nil {
+								return err
+							}
+							fmt.Fprintf(cmd.OutOrStdout(), "OK\t%s/calendar\tget_event (prompted=%t)\n", opts.account, geP)
+						}
+					}
+				}
+			default:
+				return &cliError{Code: "INVALID_USAGE", ExitCode: exitUsage, Message: fmt.Sprintf("unsupported service %q (expected gmail or calendar)", service)}
+			}
+			fmt.Fprintf(cmd.ErrOrStderr(), "\nReview or revoke saved approvals anytime at https://studio.workspace.google.com/settings\n")
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&service, "service", "", "Service to approve: gmail or calendar")
 	return cmd
 }
 

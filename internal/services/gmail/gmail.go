@@ -289,6 +289,10 @@ func (g *Guard) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in Sea
 	}
 
 	threadIDs := extractThreadIDs(raw)
+	if len(threadIDs) == 0 && hasDataProtectionOmission(raw) {
+		g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_search", Outcome: "blocked", Reason: "data_protection_policy"})
+		return nil, SearchOut{}, fmt.Errorf("Google Workspace MCP withheld results (DATA_PROTECTION_POLICY); run: gws-guard approve --account %s --service gmail", in.Account)
+	}
 	hits := make([]SearchHit, 0, len(threadIDs))
 	blocked := 0
 	for _, tid := range threadIDs {
@@ -680,6 +684,21 @@ func extractThreadIDs(raw map[string]any) []string {
 		}
 	}
 	return out
+}
+
+func hasDataProtectionOmission(raw map[string]any) bool {
+	oc, ok := raw["omittedContent"].(map[string]any)
+	if !ok {
+		return false
+	}
+	counts, _ := oc["omittedReasonCounts"].([]any)
+	for _, item := range counts {
+		m, _ := item.(map[string]any)
+		if r, _ := m["reason"].(string); strings.EqualFold(r, "DATA_PROTECTION_POLICY") {
+			return true
+		}
+	}
+	return false
 }
 
 func extractThreadMessages(raw map[string]any, allowImages bool) ([]parsedMessage, error) {

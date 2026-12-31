@@ -124,6 +124,18 @@ func DefaultCalendarRules() []AllowedHostRule {
 	}
 }
 
+// DefaultApproveRules allows ONLY POST to /mcp/v1 for the given MCP host during
+// interactive human `gws-guard approve` form-elicitation sessions.
+func DefaultApproveRules(host string) []AllowedHostRule {
+	return []AllowedHostRule{
+		{
+			Host:        host,
+			Methods:     map[string]bool{http.MethodPost: true},
+			PathPattern: regexp.MustCompile(`^/mcp/v1$`),
+		},
+	}
+}
+
 // MCPAccountUpstream connects to an official Google Streamable HTTP MCP server
 // for one account, reusing a jailed *http.Client.
 type MCPAccountUpstream struct {

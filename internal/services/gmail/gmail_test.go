@@ -361,3 +361,28 @@ func TestEphemeralRotatingAttachmentID(t *testing.T) {
 		t.Fatalf("expected FetchAttachment to use fresh upstream ID from second get_message, got len=%d", len(up.lastFetched))
 	}
 }
+
+type dppUpstream struct{}
+
+func (dppUpstream) CallTool(_ context.Context, _, tool string, _ map[string]any) (map[string]any, error) {
+	if tool == "list_labels" {
+		return map[string]any{"labels": []any{map[string]any{"id": "INBOX", "name": "INBOX"}}}, nil
+	}
+	return map[string]any{
+		"resultCountEstimate": "50",
+		"omittedContent": map[string]any{
+			"omittedReasonCounts": []any{
+				map[string]any{"reason": "DATA_PROTECTION_POLICY", "omittedCount": 2},
+			},
+		},
+	}, nil
+}
+
+func TestGmailSearchSurfacesDataProtectionPolicy(t *testing.T) {
+	cfg := &core.Config{Accounts: map[string]*core.AccountConfig{"business": {Gmail: testPolicy()}}}
+	g := NewGuard(cfg, dppUpstream{}, nil, nil, core.NewRateLimiter())
+	_, _, err := g.handleSearch(context.Background(), nil, SearchIn{Account: "business", Query: "in:inbox"})
+	if err == nil || !strings.Contains(err.Error(), "gws-guard approve --account business --service gmail") {
+		t.Fatalf("expected actionable approve error on DATA_PROTECTION_POLICY, got %v", err)
+	}
+}
