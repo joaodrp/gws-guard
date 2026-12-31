@@ -11,7 +11,7 @@
 [![Go](https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white)](go.mod)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Hardened Google Workspace MCP proxy and CLI in Go (Gmail &amp; Calendar today, extensible to Drive, Docs, and Tasks). Built on Google's official `/mcp/v1self` servers.
+Hardened Google Workspace MCP proxy and CLI in Go (Gmail &amp; Calendar today, extensible to Drive, Docs, and Tasks). Built on [Google's official Workspace MCP servers](https://developers.google.com/workspace/guides/configure-mcp-servers).
 
 </div>
 
@@ -24,7 +24,7 @@ Giving an AI agent access to your inbox is useful until you think about what liv
 
 Asking the model to "please ignore sensitive emails" is not security. **Enforcing the boundary outside the model is.**
 
-`gws-guard` sits between your agents (Claude Code, OpenCode, Pi, Cursor, Hermes, containers) and Google's official Workspace MCP servers (`gmailmcp.googleapis.com/mcp/v1self`, `calendarmcp.googleapis.com/mcp/v1self`). It enforces hard OAuth scope jails, deterministic pre-LLM quarantine, prompt-injection sanitization, and OS-level credential isolation -- with **zero local email database staged on disk**.
+`gws-guard` sits between your agents (Claude Code, OpenCode, Pi, Cursor, Hermes, containers) and [Google's official Workspace MCP servers](https://developers.google.com/workspace/guides/configure-mcp-servers). It connects to Google's [`/mcp/v1self` self-mode endpoint](https://developers.google.com/workspace/guides/mcp-server-tools) (designed for headless proxies and clients without interactive approval forms, omitting tools that always require interactive approval) and enforces hard OAuth scope jails, deterministic pre-LLM quarantine, prompt-injection sanitization, and optional OS-level credential isolation -- with **zero local email database staged on disk**.
 
 ## How it works
 
@@ -134,8 +134,10 @@ go build -o ~/.local/bin/gws-guard ./cmd/gws-guard
 
 ### 1. Create a Google Cloud OAuth client
 
+Follow [Google's Workspace MCP setup guide](https://developers.google.com/workspace/guides/configure-mcp-servers):
+
 1. In [Google Cloud Console](https://console.cloud.google.com/), enable **Gmail API** (`gmail.googleapis.com`), **Gmail MCP** (`gmailmcp.googleapis.com`), and **Calendar MCP** (`calendarmcp.googleapis.com`).
-2. Create an **OAuth 2.0 Desktop App** client (enable `is_agentic = true` in Workspace MCP settings) and add your account(s) as test users if the consent screen is in Testing mode.
+2. Under **Google Auth Platform -> Clients**, create an **OAuth 2.0 Desktop App** client, select **Use this client for an AI-powered agent**, and add your account(s) as test users if the consent screen is in Testing mode.
 
 ### 2. Configure accounts
 
