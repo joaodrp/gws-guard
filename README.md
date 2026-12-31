@@ -28,7 +28,7 @@ Prompt rules ("please ignore sensitive emails") are not a security boundary. `gw
 - 🛡️ **Pre-LLM quarantine:** 2FA/OTP codes, password resets, magic links, recovery codes, security alerts (EN + PT), drafts, and any mail tagged with your exclusion label (default `No-LLM`) return an indistinguishable `not found` (exit `4`).
 - 🧱 **Jailed HTTP transport:** Outbound requests are pinned to Google's official MCP and attachment endpoints; redirects and arbitrary URLs fail closed.
 - 🤖 **Dual frontend (MCP + CLI):** Run standard MCP (`gws-guard serve`) with zero daemon, or use the scriptable CLI and [SKILL.md](skills/gws-guard/SKILL.md) to avoid loading MCP tool schemas into context.
-- 👥 **Multi-account & isolated:** Separate policies, OAuth clients, and rate limits per account, with optional `daemon` mode (Unix socket) so bash-enabled agents and containers never touch your OAuth token files.
+- 👥 **Multi-account policies & isolation:** Per-account domain/sender blocklists, strict domain allowlists, calendar exclusions, and rate limits, with optional `daemon` mode (Unix socket) so bash-enabled agents and containers never touch your OAuth token files.
 - 🧩 **Extensible across Workspace:** Add Drive, Docs, or Tasks as a new service module and inherit the scope jail, sanitizer, rate limiter, and metadata-only audit log.
 
 ## Capabilities
