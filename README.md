@@ -29,7 +29,7 @@ Prompt rules ("please ignore sensitive emails") are not a security boundary. `gw
 - 🔒 **Google-enforced write ceiling:** Requests only narrow read and draft-create OAuth scopes; Google's API itself refuses `send`, `delete`, and `trash`.
 - 🛡️ **Pre-LLM quarantine:** 2FA/OTP codes, password resets, magic links, recovery codes, security alerts (EN + PT), drafts, and `No-LLM` mail return an indistinguishable `not found` (exit `4`).
 - 🧱 **Jailed HTTP transport:** Outbound requests are pinned to exact canonical Google `/mcp/v1self` and Gmail attachment paths; redirects and arbitrary endpoints fail closed.
-- 🤖 **Dual frontend (MCP + CLI):** Run standard MCP (`gws-guard serve`) with zero daemon, or save context tokens with the [cli.style](https://cli.style/)-aligned CLI and [SKILL.md](skills/gws-guard/SKILL.md).
+- 🤖 **Dual frontend (MCP + CLI):** Run standard MCP (`gws-guard serve`) with zero daemon, or save context tokens with the scriptable CLI and [SKILL.md](skills/gws-guard/SKILL.md).
 - 👥 **Multi-account & isolated:** Separate policies, OAuth clients, and rate limits per account, with optional `daemon` mode (`0660` Unix socket) so bash-enabled agents and containers never touch your token files.
 - 🧩 **Extensible across Workspace:** Add Drive, Docs, or Tasks as a `core.ServiceGuard` and inherit the scope jail, sanitizer, rate limiter, and metadata-only audit log.
 
@@ -200,7 +200,7 @@ Replace `gws-guard serve` with `gws-guard connect --socket /run/gws-guard/gws-gu
 
 ## CLI Demo
 
-Follows [cli.style](https://cli.style/) conventions: line-oriented stdout by default, `--json` everywhere (including JSON errors on stderr), `--query-stdin` / `--body -`, `--preview`, and semantic exit codes.
+Line-oriented stdout by default, `--json` everywhere (including JSON errors on stderr), `--query-stdin` / `--body -`, `--preview`, and semantic exit codes.
 
 ```console
 # Live inbox search (2FA, resets, drafts, and No-LLM mail are invisible)
