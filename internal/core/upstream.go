@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -136,93 +136,52 @@ func DefaultApproveRules(host string) []AllowedHostRule {
 	}
 }
 
-// MCPAccountUpstream connects to an official Google Streamable HTTP MCP server
-// for one account, reusing a jailed *http.Client.
+// MCPAccountUpstream invokes an official Google Streamable HTTP MCP server for
+// one account using stateless 2026-07-28 requests over a jailed *http.Client so
+// saved ALLOW_TOOL_ALWAYS approvals are honored on /mcp/v1self.
 type MCPAccountUpstream struct {
-	Endpoint   string
-	HTTPClient *http.Client
+	Endpoint      string
+	HTTPClient    *http.Client
+	ClientVersion string
 
-	mu      sync.Mutex
-	client  *mcp.Client
-	session *mcp.ClientSession
-}
-
-func (u *MCPAccountUpstream) ensureSession(ctx context.Context) (*mcp.ClientSession, error) {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	if u.session != nil {
-		return u.session, nil
-	}
-	u.client = mcp.NewClient(&mcp.Implementation{Name: "gws-guard", Version: "0.1.0"}, nil)
-	transport := &mcp.StreamableClientTransport{
-		Endpoint:   u.Endpoint,
-		HTTPClient: u.HTTPClient,
-		MaxRetries: 2,
-	}
-	sess, err := u.client.Connect(ctx, transport, nil)
-	if err != nil {
-		return nil, fmt.Errorf("connect upstream MCP %s: %w", u.Endpoint, err)
-	}
-	u.session = sess
-	return sess, nil
+	nextID atomic.Int64
 }
 
 func (u *MCPAccountUpstream) CallTool(ctx context.Context, tool string, args map[string]any) (map[string]any, error) {
-	sess, err := u.ensureSession(ctx)
+	reqID := u.nextID.Add(1)
+	resObj, err := postMCPToolCall(ctx, u.HTTPClient, u.Endpoint, u.ClientVersion, reqID, tool, args, "", nil)
 	if err != nil {
 		return nil, err
 	}
-	res, err := sess.CallTool(ctx, &mcp.CallToolParams{
-		Name:      tool,
-		Arguments: args,
-	})
-	if err != nil {
-		// M8: Do not tear down shared session on caller cancellation; close outside lock on transport failure.
-		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			var toClose *mcp.ClientSession
-			u.mu.Lock()
-			if u.session == sess {
-				toClose = u.session
-				u.session = nil
-			}
-			u.mu.Unlock()
-			if toClose != nil {
-				_ = toClose.Close()
-			}
-		}
-		return nil, err
+	if rt, _ := resObj["resultType"].(string); rt == "input_required" {
+		return nil, ErrDataProtectionPolicy
 	}
-	if res.IsError {
-		return nil, classifyUpstreamToolError(res)
+	if isErr, _ := resObj["isError"].(bool); isErr {
+		return nil, classifyUpstreamErrorText(extractTextFromResult(resObj))
 	}
-	if m, ok := res.StructuredContent.(map[string]any); ok {
-		return m, nil
-	}
-	for _, c := range res.Content {
-		if tc, ok := c.(*mcp.TextContent); ok {
-			var parsed map[string]any
-			if err := json.Unmarshal([]byte(tc.Text), &parsed); err == nil {
-				return parsed, nil
-			}
-			return map[string]any{"text": tc.Text}, nil
-		}
-	}
-	return map[string]any{}, nil
+	return extractJSONPayloadFromResult(resObj), nil
 }
 
 // ErrDataProtectionPolicy indicates Google's Workspace MCP server blocked a
 // tool call due to DLP, grounding, or user-review approval policy.
 var ErrDataProtectionPolicy = errors.New("upstream MCP blocked by data protection or grounding policy")
 
+func classifyUpstreamErrorText(text string) error {
+	low := strings.ToLower(text)
+	if strings.Contains(low, "dlp") ||
+		strings.Contains(low, "grounding policies") ||
+		strings.Contains(low, "data_protection_policy") ||
+		strings.Contains(low, "missingrequiredclientcapability") {
+		return ErrDataProtectionPolicy
+	}
+	return errors.New("upstream MCP tool returned error")
+}
+
 func classifyUpstreamToolError(res *mcp.CallToolResult) error {
 	for _, c := range res.Content {
 		if tc, ok := c.(*mcp.TextContent); ok {
-			low := strings.ToLower(tc.Text)
-			if strings.Contains(low, "dlp") ||
-				strings.Contains(low, "grounding policies") ||
-				strings.Contains(low, "data_protection_policy") ||
-				strings.Contains(low, "missingrequiredclientcapability") {
-				return ErrDataProtectionPolicy
+			if err := classifyUpstreamErrorText(tc.Text); errors.Is(err, ErrDataProtectionPolicy) {
+				return err
 			}
 		}
 	}

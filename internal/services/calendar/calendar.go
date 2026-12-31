@@ -363,6 +363,36 @@ func (g *Guard) resolveAllowedCalendars(ctx context.Context, account string, pol
 		raw, err := g.upstream.CallTool(ctx, account, "list_calendars", args)
 		if err != nil {
 			if isDataProtectionErr(err) {
+				// Google Calendar MCP fails all of list_calendars when any subscribed/shared
+				// external calendar triggers DLP/grounding policies. When exclusions contain no
+				// ID/email patterns, safely fall back to primary-only after verifying primary's
+				// own summary against exclude_calendars; stay fail-closed otherwise.
+				if page == 0 && canFallbackToPrimary(pol.ExcludeCalendars) {
+					pRaw, perr := g.upstream.CallTool(ctx, account, "list_events", map[string]any{"calendarId": "primary", "pageSize": 1})
+					if perr == nil {
+						summary := core.SanitizeText(strField(pRaw, "summary"))
+						if len(pol.ExcludeCalendars) > 0 && (summary == "" || isExcludedCalendar("primary", summary, pol.ExcludeCalendars)) {
+							return cachedAllowedCals{}, approvalRequiredErr(account)
+						}
+						if summary == "" {
+							summary = "primary"
+						}
+						entry := cachedAllowedCals{
+							ids:       map[string]bool{"primary": true},
+							primaryID: "primary",
+							list: []CalendarInfo{{
+								ID:       "primary",
+								Summary:  summary,
+								TimeZone: strField(pRaw, "timeZone"),
+							}},
+							expiresAt: now.Add(calCacheTTL),
+						}
+						g.mu.Lock()
+						g.allowed[account] = entry
+						g.mu.Unlock()
+						return entry, nil
+					}
+				}
 				return cachedAllowedCals{}, approvalRequiredErr(account)
 			}
 			return cachedAllowedCals{}, err
@@ -466,6 +496,19 @@ func isExcludedCalendar(id, summary string, excluded []string) bool {
 		}
 	}
 	return false
+}
+
+func canFallbackToPrimary(excluded []string) bool {
+	for _, ex := range excluded {
+		ex = strings.TrimSpace(ex)
+		if ex == "" {
+			continue
+		}
+		if strings.EqualFold(ex, "primary") || strings.Contains(ex, "@") {
+			return false
+		}
+	}
+	return true
 }
 
 func isDataProtectionErr(err error) bool {

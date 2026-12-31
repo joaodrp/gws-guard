@@ -50,71 +50,10 @@ func CallToolWithElicitation(
 	var inputResponses map[string]any
 	prompted := false
 
-	for attempt := 1; attempt <= 4; attempt++ {
-		params := map[string]any{
-			"name":      toolName,
-			"arguments": args,
-			"_meta": map[string]any{
-				"io.modelcontextprotocol/protocolVersion": mcpElicitationProtocolVersion,
-				"io.modelcontextprotocol/clientInfo": map[string]any{
-					"name":    "gws-guard",
-					"version": clientVersion,
-				},
-				"io.modelcontextprotocol/clientCapabilities": map[string]any{
-					"elicitation": map[string]any{"form": map[string]any{}},
-				},
-			},
-		}
-		if reqState != "" {
-			params["requestState"] = reqState
-			params["inputResponses"] = inputResponses
-		}
-
-		body, err := json.Marshal(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      attempt,
-			"method":  "tools/call",
-			"params":  params,
-		})
+	for attempt := int64(1); attempt <= 4; attempt++ {
+		resObj, err := postMCPToolCall(ctx, httpClient, endpoint, clientVersion, attempt, toolName, args, reqState, inputResponses)
 		if err != nil {
 			return nil, prompted, err
-		}
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-		if err != nil {
-			return nil, prompted, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json, text/event-stream")
-		req.Header.Set("MCP-Protocol-Version", mcpElicitationProtocolVersion)
-		req.Header.Set("MCP-Method", "tools/call")
-		req.Header.Set("MCP-Name", toolName)
-
-		resp, err := httpClient.Do(req)
-		if err != nil {
-			return nil, prompted, err
-		}
-		rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
-		_ = resp.Body.Close()
-		if readErr != nil {
-			return nil, prompted, readErr
-		}
-		if resp.StatusCode != http.StatusOK {
-			return nil, prompted, fmt.Errorf("upstream MCP returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rawBody)))
-		}
-
-		rpcPayload, err := decodeMCPHTTPResponse(resp.Header.Get("Content-Type"), rawBody)
-		if err != nil {
-			return nil, prompted, err
-		}
-
-		if errObj, hasErr := rpcPayload["error"].(map[string]any); hasErr && errObj != nil {
-			msg, _ := errObj["message"].(string)
-			return nil, prompted, fmt.Errorf("upstream MCP error: %s", msg)
-		}
-		resObj, ok := rpcPayload["result"].(map[string]any)
-		if !ok {
-			return nil, prompted, errors.New("malformed MCP JSON-RPC response: missing result")
 		}
 
 		if rt, _ := resObj["resultType"].(string); rt == "input_required" {
@@ -154,6 +93,90 @@ func CallToolWithElicitation(
 		return extractJSONPayloadFromResult(resObj), prompted, nil
 	}
 	return nil, prompted, errors.New("exceeded maximum elicitation rounds")
+}
+
+func postMCPToolCall(
+	ctx context.Context,
+	httpClient *http.Client,
+	endpoint string,
+	clientVersion string,
+	reqID int64,
+	toolName string,
+	args map[string]any,
+	reqState string,
+	inputResponses map[string]any,
+) (map[string]any, error) {
+	if args == nil {
+		args = map[string]any{}
+	}
+	if clientVersion == "" {
+		clientVersion = "0.1.0"
+	}
+	params := map[string]any{
+		"name":      toolName,
+		"arguments": args,
+		"_meta": map[string]any{
+			"io.modelcontextprotocol/protocolVersion": mcpElicitationProtocolVersion,
+			"io.modelcontextprotocol/clientInfo": map[string]any{
+				"name":    "gws-guard",
+				"version": clientVersion,
+			},
+			"io.modelcontextprotocol/clientCapabilities": map[string]any{
+				"elicitation": map[string]any{"form": map[string]any{}},
+			},
+		},
+	}
+	if reqState != "" {
+		params["requestState"] = reqState
+		params["inputResponses"] = inputResponses
+	}
+
+	body, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      reqID,
+		"method":  "tools/call",
+		"params":  params,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("MCP-Protocol-Version", mcpElicitationProtocolVersion)
+	req.Header.Set("MCP-Method", "tools/call")
+	req.Header.Set("MCP-Name", toolName)
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("upstream MCP returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rawBody)))
+	}
+
+	rpcPayload, err := decodeMCPHTTPResponse(resp.Header.Get("Content-Type"), rawBody)
+	if err != nil {
+		return nil, err
+	}
+	if errObj, hasErr := rpcPayload["error"].(map[string]any); hasErr && errObj != nil {
+		msg, _ := errObj["message"].(string)
+		return nil, fmt.Errorf("upstream MCP error: %s", msg)
+	}
+	resObj, ok := rpcPayload["result"].(map[string]any)
+	if !ok {
+		return nil, errors.New("malformed MCP JSON-RPC response: missing result")
+	}
+	return resObj, nil
 }
 
 func decodeMCPHTTPResponse(contentType string, raw []byte) (map[string]any, error) {
