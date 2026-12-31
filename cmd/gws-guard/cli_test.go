@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -148,5 +149,24 @@ func TestDaemonCLICommandsAndStyleContracts(t *testing.T) {
 	var envelope map[string]map[string]any
 	if jerr := json.Unmarshal(errOut.Bytes(), &envelope); jerr != nil || envelope["error"]["code"] != "INVALID_USAGE" {
 		t.Fatalf("expected structured JSON error envelope, got %q (err=%v)", errOut.String(), jerr)
+	}
+}
+
+func TestDoctorReportsPdftotextStatus(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	cfgTOML := "data_dir = " + `"` + dir + `"` + "\n" +
+		"[accounts.personal.gmail]\n" +
+		"enabled = true\n" +
+		"client_id = \"cid-1\"\n" +
+		"allow_attachments = true\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Run with empty PATH so pdftotext is guaranteed missing -> expect warn check in JSON.
+	t.Setenv("PATH", "")
+	stdout, _, _ := runCLI(t, "", "doctor", "--config", cfgPath, "--json")
+	if !strings.Contains(stdout, `"service": "pdftotext"`) || !strings.Contains(stdout, `"status": "warn"`) {
+		t.Fatalf("expected doctor --json to include pdftotext warn check, got %q", stdout)
 	}
 }
