@@ -30,10 +30,9 @@ Asking the model to "please ignore sensitive emails" is not security. **Enforcin
 
 ```mermaid
 flowchart LR
-  Agent["AI Agent / Container\n(MCP client or CLI)"]
-  UDS["0660 Unix Socket\n(no OAuth tokens here)"]
-  subgraph Daemon["gws-guard daemon (dedicated OS user)"]
-    Jail["OAuth Scope & HTTP Path Jail"]
+  Agent["AI Agent\n(Claude Code, OpenCode, Cursor, ...)"]
+  subgraph Guard["gws-guard"]
+    Jail["OAuth Scope & Path Jail"]
     Quar["Pre-LLM Quarantine\n(2FA, resets, No-LLM, drafts)"]
     San["HTML / Unicode / URL / Secret Sanitizer"]
     Att["In-Memory Attachment Extractor"]
@@ -41,15 +40,15 @@ flowchart LR
   end
   Google["Google Official MCP\ngmailmcp / calendarmcp\n/mcp/v1self"]
 
-  Agent --> UDS --> Daemon --> Google
+  Agent --> Guard --> Google
 ```
 
-Every call passes through four independent walls:
+Every call passes through three walls by default, plus an optional fourth wall for containers and bash-enabled agents:
 
 1. **Google enforces the write ceiling.** `gws-guard` requests only `gmail.messages.readonly`, `gmail.labels.readonly`, `gmail.drafts.create`, and `calendar.readonly`. Google's API refuses `send`, `delete`, `trash`, and filter edits even if `gws-guard` itself were compromised. Tokens are verified against Google's `tokeninfo` endpoint (exact scope allowlist + `client_id` audience binding) on login, load, and refresh.
-2. **Agents never touch tokens.** Run `gws-guard daemon` under a dedicated Linux user ([deploy/gws-guard.service](deploy/gws-guard.service)) and expose only the `0660` Unix domain socket. Agents connect via `gws-guard connect` (MCP) or `gws-guard gmail|calendar ...` (CLI).
-3. **Sensitive mail disappears before the LLM sees it.** Live search injects `-label:No-LLM -in:drafts`, blocks auth/OTP search terms, hides result counts, and classifies full message bodies before returning a single byte. 2FA/OTP codes, password resets, magic links, recovery codes, security alerts (EN + PT), `No-LLM`-labeled mail, drafts, and blocked senders/domains return an indistinguishable `not found` (exit `4`).
-4. **Everything that gets through is scrubbed.** Hidden HTML (`display:none`, `font-size:0`, comments, `<script>`, `<style>`), zero-width and Unicode Tag smuggling (`U+E0000..U+E007F`), URL query/fragment/high-entropy path tokens, API keys, JWTs, Luhn card numbers, and IBANs are stripped or masked before output.
+2. **Sensitive mail disappears before the LLM sees it.** Live search injects `-label:No-LLM -in:drafts`, blocks auth/OTP search terms, hides result counts, and classifies full message bodies before returning a single byte. 2FA/OTP codes, password resets, magic links, recovery codes, security alerts (EN + PT), `No-LLM`-labeled mail, drafts, and blocked senders/domains return an indistinguishable `not found` (exit `4`).
+3. **Everything that gets through is scrubbed.** Hidden HTML (`display:none`, `font-size:0`, comments, `<script>`, `<style>`), zero-width and Unicode Tag smuggling (`U+E0000..U+E007F`), URL query/fragment/high-entropy path tokens, API keys, JWTs, Luhn card numbers, and IBANs are stripped or masked before output.
+4. **Optional: isolate OAuth tokens from agents (`daemon` mode).** By default, `gws-guard serve` runs as a single stdio process with zero background services. If you run autonomous agents with shell access or containers (where a prompt-injected agent could `cat` your token file), run `gws-guard daemon` under a separate OS user and expose only its `0660` Unix socket -- agents can talk through the guard, never read the tokens.
 
 See the full [Threat Model](docs/threat-model.md) for trust boundaries, threat-to-control mappings, and residual risks.
 
@@ -164,21 +163,15 @@ gws-guard doctor --json
 
 ### 4. Connect your agents
 
-#### Mode A: Hardened UDS daemon (recommended)
+#### Direct stdio (default -- zero daemon, zero socket)
 
-Run the daemon (directly or via [deploy/gws-guard.service](deploy/gws-guard.service)):
-
-```sh
-gws-guard daemon --socket /run/gws-guard/gws-guard.sock
-```
-
-Point any MCP client at the thin stdio bridge (`gws-guard connect`), or let agents call the CLI directly using [skills/gws-guard/SKILL.md](skills/gws-guard/SKILL.md).
+Point your MCP client straight at `gws-guard serve`. No background service needed.
 
 <details>
 <summary><strong>Claude Code</strong></summary>
 
 ```sh
-claude mcp add gws-guard -- gws-guard connect --socket /run/gws-guard/gws-guard.sock
+claude mcp add gws-guard -- gws-guard serve
 ```
 
 </details>
@@ -192,7 +185,7 @@ claude mcp add gws-guard -- gws-guard connect --socket /run/gws-guard/gws-guard.
   "mcp": {
     "gws-guard": {
       "type": "local",
-      "command": ["gws-guard", "connect", "--socket", "/run/gws-guard/gws-guard.sock"]
+      "command": ["gws-guard", "serve"]
     }
   }
 }
@@ -208,7 +201,7 @@ claude mcp add gws-guard -- gws-guard connect --socket /run/gws-guard/gws-guard.
   "mcpServers": {
     "gws-guard": {
       "command": "gws-guard",
-      "args": ["connect", "--socket", "/run/gws-guard/gws-guard.sock"]
+      "args": ["serve"]
     }
   }
 }
@@ -216,9 +209,15 @@ claude mcp add gws-guard -- gws-guard connect --socket /run/gws-guard/gws-guard.
 
 </details>
 
-#### Mode B: Direct stdio (single-user, no daemon)
+#### Optional: Daemon + Unix socket (for containers, CLI mode, or OS-level token isolation)
 
-Replace `["gws-guard", "connect", ...]` above with `["gws-guard", "serve"]`.
+Use `daemon` mode when you want to (a) keep OAuth tokens unreadable to bash-enabled agents or containers (run [deploy/gws-guard.service](deploy/gws-guard.service) under a dedicated OS user and mount only the `0660` socket), or (b) run `gws-guard gmail|calendar ...` CLI commands with shared label/calendar caches and rate limits:
+
+```sh
+gws-guard daemon --socket /run/gws-guard/gws-guard.sock
+```
+
+Then replace `gws-guard serve` in your MCP client config with `gws-guard connect --socket /run/gws-guard/gws-guard.sock`, or let agents invoke the CLI using [skills/gws-guard/SKILL.md](skills/gws-guard/SKILL.md).
 
 ## CLI surface
 
