@@ -25,7 +25,7 @@ Prompt rules ("please ignore sensitive emails") are not a security boundary. `gw
 ## Highlights
 
 - 🔒 **Google-enforced write ceiling:** Requests only narrow read and draft-create OAuth scopes; Google's API itself refuses `send`, `delete`, and `trash`.
-- 🛡️ **Pre-LLM quarantine:** 2FA/OTP codes, password resets, magic links, recovery codes, security alerts (EN + PT), drafts, and `No-LLM` mail return an indistinguishable `not found` (exit `4`).
+- 🛡️ **Pre-LLM quarantine:** 2FA/OTP codes, password resets, magic links, recovery codes, security alerts (EN + PT), drafts, and any mail tagged with your exclusion label (default `No-LLM`) return an indistinguishable `not found` (exit `4`).
 - 🧱 **Jailed HTTP transport:** Outbound requests are pinned to exact canonical Google `/mcp/v1self` and Gmail attachment paths; redirects and arbitrary endpoints fail closed.
 - 🤖 **Dual frontend (MCP + CLI):** Run standard MCP (`gws-guard serve`) with zero daemon, or save context tokens with the scriptable CLI and [SKILL.md](skills/gws-guard/SKILL.md).
 - 👥 **Multi-account & isolated:** Separate policies, OAuth clients, and rate limits per account, with optional `daemon` mode (`0660` Unix socket) so bash-enabled agents and containers never touch your token files.
@@ -44,7 +44,7 @@ Anything `gws-guard` cannot make safe is excluded on purpose.
 | Read image attachments (PNG, JPEG) | ⚙️ | Off by default (`allow_image_attachments = false`); sniffed, bounded, re-encoded to PNG when enabled |
 | Create plain-text drafts | ✅ | `gmail.drafts.create` only; no recipients on new drafts; reply recipient derived server-side; sensitive text refused |
 | Send, delete, trash, or edit filters | ❌ | Excluded from OAuth scopes; refused by Google's API |
-| Read 2FA/OTP, password resets, magic links, `No-LLM`, drafts | ❌ | Deterministic quarantine (EN + PT) -> indistinguishable `not found` |
+| Read 2FA/OTP, password resets, magic links, drafts, or excluded-label mail | ❌ | Deterministic quarantine (EN + PT) + configurable Gmail `exclude_label` (default `No-LLM`) -> indistinguishable `not found` |
 
 ### Google Calendar
 
@@ -78,7 +78,7 @@ flowchart LR
 `gws-guard` connects to Google's [`/mcp/v1self` self-mode endpoint](https://developers.google.com/workspace/guides/mcp-server-tools) (designed for headless proxies without interactive approval forms) and enforces four layers:
 
 1. **Server-enforced OAuth ceiling:** Requests only [`gmail.messages.readonly`, `gmail.labels.readonly`, `gmail.drafts.create`](https://developers.google.com/workspace/gmail/api/auth/scopes), and [`calendar.readonly`](https://developers.google.com/workspace/calendar/api/auth). Exact scopes and `client_id` audience are verified via Google's `tokeninfo` endpoint on login, load, and refresh.
-2. **Pre-LLM quarantine:** Live search injects `-label:No-LLM -in:drafts`, blocks auth/OTP queries, hides result counts, and classifies full message bodies (`messageFormat=FULL_CONTENT`) before returning a byte.
+2. **Pre-LLM quarantine:** Live search injects `-label:<exclude_label> -in:drafts` (default `No-LLM`), blocks auth/OTP queries, hides result counts, and classifies full message bodies (`messageFormat=FULL_CONTENT`) before returning a byte.
 3. **Content sanitization & safe attachments:** Strips hidden HTML (`display:none`, `font-size:0`, comments, `<script>`, `<style>`) and Unicode Tag smuggling (`U+E0000..U+E007F`), scrubs URL tokens, and masks API keys, JWTs, Luhn cards, and IBANs. Safe attachments are extracted in memory (`pdftotext` for PDF, stdlib XML for DOCX/XLSX) and run through the same quarantine filter.
 4. **Optional OS-level token isolation (`daemon` mode):** By default, `gws-guard serve` runs as a single stdio process. For containers or bash-enabled agents that could read local files, run `gws-guard daemon` under a separate OS user and expose only its `0660` Unix socket so agents can never read your OAuth tokens.
 
@@ -201,7 +201,7 @@ Replace `gws-guard serve` with `gws-guard connect --socket /run/gws-guard/gws-gu
 Line-oriented stdout by default, `--json` everywhere (including JSON errors on stderr), `--query-stdin` / `--body -`, `--preview`, and semantic exit codes.
 
 ```console
-# Live inbox search (2FA, resets, drafts, and No-LLM mail are invisible)
+# Live inbox search (2FA, resets, drafts, and excluded-label mail are invisible)
 $ gws-guard gmail messages search 'from:acme invoice' --account personal
 18f2a9c0e1b2	2026-12-28T09:14:00Z	billing@acme.com	Invoice #4821
 
