@@ -5,13 +5,11 @@
   <img alt="gws-guard — Guarded Google Workspace MCP and CLI proxy for AI agents" width="320" src="docs/assets/logo-light.svg">
 </picture>
 
-**Give AI agents Google Workspace access without exposing 2FA codes, password resets, or send/delete permissions.**
-
 [![CI](https://github.com/joaodrp/gws-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/joaodrp/gws-guard/actions/workflows/ci.yml)
 [![Go](https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white)](go.mod)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Hardened [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) proxy and CLI in Go for [Google's official Workspace MCP servers](https://developers.google.com/workspace/guides/configure-mcp-servers) (Gmail &amp; Calendar today; extensible to Drive, Docs, and Tasks).
+Give AI agents Google Workspace access without exposing 2FA codes, password resets, or send/delete permissions. Built on [Google's official Workspace MCP servers](https://developers.google.com/workspace/guides/configure-mcp-servers).
 
 </div>
 
