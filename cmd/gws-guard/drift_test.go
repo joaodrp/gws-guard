@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/BurntSushi/toml"
 	"github.com/joaodrp/gws-guard/internal/core"
 	"github.com/joaodrp/gws-guard/internal/services/calendar"
 	"github.com/joaodrp/gws-guard/internal/services/gmail"
@@ -254,5 +255,44 @@ func TestSocialPreviewPNGFresh(t *testing.T) {
 	want := strings.TrimSpace(string(sumBytes))
 	if got != want {
 		t.Fatalf("docs/assets/social-preview.html changed without re-rendering PNG (got=%s want=%s); run ./scripts/render-assets", got, want)
+	}
+}
+
+func TestConfigKeysDocumentedInREADME(t *testing.T) {
+	rootDir := repoRoot(t)
+	readmeRaw, err := os.ReadFile(filepath.Join(rootDir, "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	readmeText := string(readmeRaw)
+
+	var parsed map[string]any
+	if _, err := toml.DecodeFile(filepath.Join(rootDir, "config.example.toml"), &parsed); err != nil {
+		t.Fatalf("decode config.example.toml: %v", err)
+	}
+
+	checkKey := func(k string) {
+		if !strings.Contains(readmeText, "`"+k+"`") {
+			t.Errorf("config.example.toml key %q is not documented in README.md", k)
+		}
+	}
+	for k, v := range parsed {
+		if k == "accounts" {
+			accs, _ := v.(map[string]any)
+			for _, av := range accs {
+				am, _ := av.(map[string]any)
+				for svc, sv := range am {
+					if svc != "gmail" && svc != "calendar" {
+						continue
+					}
+					sm, _ := sv.(map[string]any)
+					for sk := range sm {
+						checkKey(sk)
+					}
+				}
+			}
+			continue
+		}
+		checkKey(k)
 	}
 }
