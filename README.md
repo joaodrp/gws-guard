@@ -110,7 +110,7 @@ cp config.example.toml ~/.config/gws-guard/config.toml
 chmod 600 ~/.config/gws-guard/config.toml
 ```
 
-Export your OAuth client secrets in the environment (matching `client_secret_env` in `config.toml`; never store secrets in the TOML file):
+Export your OAuth client secrets in the environment (or pipe them once into the OS keychain via `gws-guard auth --client-secret-stdin`; never store secrets in the TOML file). By default (`token_store = "auto"`), OAuth tokens are saved in your OS keychain (macOS Keychain / Linux Secret Service) with automatic `0600` file fallback for headless servers and systemd daemons:
 
 ```sh
 export GWS_GUARD_PERSONAL_GMAIL_SECRET="your-gmail-client-secret"

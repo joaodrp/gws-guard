@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zalando/go-keyring"
 	"golang.org/x/oauth2"
 )
 
@@ -171,5 +172,31 @@ func TestTokenSourceRejectsMissingClientID(t *testing.T) {
 	_, err := store.TokenSource(context.Background(), &oauth2.Config{ClientID: "client-123"}, "personal", "calendar", req, nil)
 	if err == nil {
 		t.Fatal("expected stored token with missing client_id to be rejected")
+	}
+}
+
+func TestTokenStoreKeyringBackend(t *testing.T) {
+	keyring.MockInit()
+	store := NewTokenStoreWithMode(t.TempDir(), "keyring")
+	req := []string{"https://www.googleapis.com/auth/calendar.readonly"}
+	st := &StoredToken{
+		Token:         &oauth2.Token{AccessToken: "tok-kr", RefreshToken: "ref-kr"},
+		GrantedScopes: req,
+		ClientID:      "client-kr",
+		Account:       "personal",
+		Service:       "calendar",
+	}
+	if err := store.Save(st, req, nil); err != nil {
+		t.Fatalf("Save keyring failed: %v", err)
+	}
+	loaded, err := store.Load("personal", "calendar", req, nil)
+	if err != nil || loaded.Token.AccessToken != "tok-kr" || loaded.ClientID != "client-kr" {
+		t.Fatalf("Load keyring mismatch: loaded=%+v err=%v", loaded, err)
+	}
+	if err := store.SaveClientSecret("personal", "calendar", "sec-kr-123"); err != nil {
+		t.Fatalf("SaveClientSecret failed: %v", err)
+	}
+	if got := store.ResolveClientSecret("personal", "calendar", "UNSET_ENV_VAR_XYZ"); got != "sec-kr-123" {
+		t.Fatalf("expected keyring client secret, got %q", got)
 	}
 }

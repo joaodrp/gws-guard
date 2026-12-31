@@ -18,9 +18,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zalando/go-keyring"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 )
+
+const keyringService = "gws-guard"
 
 // ForbiddenScopes are Google OAuth scopes unconditionally refused regardless of policy.
 var ForbiddenScopes = map[string]string{
@@ -83,21 +86,68 @@ func ValidateGrantedScopes(granted, required []string, extraForbidden map[string
 	return nil
 }
 
-// TokenStore manages separate per-account, per-service OAuth tokens on disk (0600).
+// TokenStore manages separate per-account, per-service OAuth tokens in the OS
+// keychain (macOS Keychain / Linux Secret Service / Windows Credential Manager)
+// and/or atomic 0600 files on disk.
 type TokenStore struct {
-	dir string
-	mu  sync.Mutex
+	dir  string
+	mode string // "file", "keyring", or "auto"
+	mu   sync.Mutex
 }
 
+// NewTokenStore returns a file-backed TokenStore (0600 files under dataDir/tokens).
 func NewTokenStore(dataDir string) *TokenStore {
-	return &TokenStore{dir: filepath.Join(dataDir, "tokens")}
+	return &TokenStore{dir: filepath.Join(dataDir, "tokens"), mode: "file"}
+}
+
+// NewTokenStoreWithMode returns a TokenStore configured for "auto", "keyring", or "file".
+func NewTokenStoreWithMode(dataDir, mode string) *TokenStore {
+	if mode == "" {
+		mode = "auto"
+	}
+	return &TokenStore{dir: filepath.Join(dataDir, "tokens"), mode: mode}
 }
 
 func (ts *TokenStore) tokenPath(account, service string) string {
 	return filepath.Join(ts.dir, fmt.Sprintf("%s.%s.json", account, service))
 }
 
-// Save writes a validated token atomically with mode 0600 using a unique temp file.
+func keyringTokenKey(account, service string) string {
+	return fmt.Sprintf("token:%s:%s", account, service)
+}
+
+func keyringSecretKey(account, service string) string {
+	return fmt.Sprintf("client_secret:%s:%s", account, service)
+}
+
+// SaveClientSecret stores an OAuth client secret in the OS keychain (keyring/auto modes).
+func (ts *TokenStore) SaveClientSecret(account, service, secret string) error {
+	if ts.mode == "file" {
+		return errors.New("cannot store client secret in keyring when token_store=file; use client_secret_env")
+	}
+	secret = strings.TrimSpace(secret)
+	if secret == "" {
+		return errors.New("client secret cannot be empty")
+	}
+	return keyring.Set(keyringService, keyringSecretKey(account, service), secret)
+}
+
+// ResolveClientSecret checks the configured env var first, then falls back to the OS keychain.
+func (ts *TokenStore) ResolveClientSecret(account, service, envName string) string {
+	if envName != "" {
+		if v := os.Getenv(envName); v != "" {
+			return v
+		}
+	}
+	if ts.mode == "keyring" || ts.mode == "auto" {
+		if v, err := keyring.Get(keyringService, keyringSecretKey(account, service)); err == nil && v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// Save writes a validated token to the OS keychain and/or atomically with mode 0600 on disk.
 func (ts *TokenStore) Save(st *StoredToken, requiredScopes []string, extraForbidden map[string]string) error {
 	if err := ValidateGrantedScopes(st.GrantedScopes, requiredScopes, extraForbidden); err != nil {
 		return err
@@ -105,14 +155,25 @@ func (ts *TokenStore) Save(st *StoredToken, requiredScopes []string, extraForbid
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 
-	if err := os.MkdirAll(ts.dir, 0o700); err != nil {
-		return fmt.Errorf("create token dir: %w", err)
-	}
 	copyTok := *st
 	copyTok.UpdatedAt = time.Now().UTC()
 	data, err := json.MarshalIndent(&copyTok, "", "  ")
 	if err != nil {
 		return err
+	}
+
+	if ts.mode == "keyring" || ts.mode == "auto" {
+		if err := keyring.Set(keyringService, keyringTokenKey(st.Account, st.Service), string(data)); err == nil {
+			st.UpdatedAt = copyTok.UpdatedAt
+			return nil
+		} else if ts.mode == "keyring" {
+			return fmt.Errorf("save token to OS keyring: %w", err)
+		}
+		// In "auto" mode, fall through to 0600 file when no desktop keyring is available (e.g. headless systemd).
+	}
+
+	if err := os.MkdirAll(ts.dir, 0o700); err != nil {
+		return fmt.Errorf("create token dir: %w", err)
 	}
 	dst := ts.tokenPath(st.Account, st.Service)
 	tmpFile, err := os.CreateTemp(ts.dir, fmt.Sprintf(".%s.%s.*.tmp", st.Account, st.Service))
@@ -153,9 +214,20 @@ func (ts *TokenStore) Load(account, service string, requiredScopes []string, ext
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 
-	raw, err := os.ReadFile(ts.tokenPath(account, service))
-	if err != nil {
-		return nil, err
+	var raw []byte
+	var err error
+	if ts.mode == "keyring" || ts.mode == "auto" {
+		if val, kerr := keyring.Get(keyringService, keyringTokenKey(account, service)); kerr == nil {
+			raw = []byte(val)
+		} else if ts.mode == "keyring" {
+			return nil, fmt.Errorf("load token from OS keyring: %w", kerr)
+		}
+	}
+	if raw == nil {
+		raw, err = os.ReadFile(ts.tokenPath(account, service))
+		if err != nil {
+			return nil, err
+		}
 	}
 	var st StoredToken
 	if err := json.Unmarshal(raw, &st); err != nil {

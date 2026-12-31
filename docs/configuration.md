@@ -8,9 +8,10 @@ Each `[accounts.<name>]` block defines independent policies, OAuth clients, and 
 
 | Key | Default | Purpose |
 | --- | --- | --- |
-| `data_dir` | `~/.local/state/gws-guard` | Directory for `0600` OAuth token files |
+| `data_dir` | `~/.local/state/gws-guard` | Directory for `0600` OAuth token files (when using file fallback) |
 | `audit_log_path` | `<data_dir>/audit.jsonl` | Metadata-only audit log (never logs bodies, subjects, or tokens) |
 | `socket_path` | `<data_dir>/gws-guard.sock` | Unix socket path used by optional `daemon` / `connect` / CLI modes |
+| `token_store` | `"auto"` | `"auto"` (OS keychain with `0600` file fallback for headless/systemd), `"keyring"` (OS keychain only), or `"file"` (`0600` files only) |
 
 ## Gmail (`[accounts.<name>.gmail]`)
 
