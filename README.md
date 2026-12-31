@@ -22,7 +22,7 @@ Hardened [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) proxy 
 
 Connecting an AI agent directly to your inbox exposes 2FA codes, password-reset links, magic sign-in URLs, bank alerts, and full send/delete permissions. A single prompt injection in a newsletter or calendar invite can hijack a raw MCP server into reading a reset link, emailing secrets out, or deleting mail.
 
-Prompt rules ("please ignore sensitive emails") are not a security boundary. `gws-guard` enforces the boundary outside the model, with **zero local email database stored on disk**.
+Prompt rules ("please ignore sensitive emails") are not a security boundary. `gws-guard` enforces the boundary outside the model as a stateless proxy.
 
 ## How it works
 
