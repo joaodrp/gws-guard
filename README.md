@@ -15,9 +15,9 @@ Security proxy in front of [Google's official Workspace MCP servers](https://dev
 
 ## Why this exists
 
-Google's official Workspace MCP servers and CLI (`gwscli`) give AI agents direct access to your inbox and calendar, which also exposes 2FA codes, password-reset links, magic sign-in URLs, bank alerts, and send/delete permissions. A single prompt injection in a newsletter or calendar invite can hijack an agent into reading a reset link, emailing secrets out, or deleting mail.
+Google's official Workspace MCP servers and CLI (`gwscli`) give AI agents direct access to your Google Workspace account, which also exposes 2FA codes, password-reset links, magic sign-in URLs, bank alerts, and destructive write permissions (send, delete, modify). A single prompt injection in an email, calendar invite, or shared document can hijack an agent into reading secrets or mutating your account.
 
-`gws-guard` complements Google's official MCP servers by sitting in front of them as a stateless security proxy, enforcing the boundary outside the model instead of relying on prompt rules.
+`gws-guard` complements Google's official MCP servers by sitting in front of them as a stateless security proxy, enforcing the boundary outside the model instead of relying on prompt rules. Gmail and Google Calendar are supported today; additional Workspace services plug into the same boundary.
 
 ## Highlights
 
