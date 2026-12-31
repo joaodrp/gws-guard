@@ -38,21 +38,21 @@ Anything `gws-guard` cannot make safe is excluded on purpose.
 ### Gmail
 
 | Capability | Status | Enforcement |
-| --- | :-: | --- |
-| Search & read non-sensitive mail | ✅ | Live search via Google's Gmail MCP server; pre-LLM quarantine + sanitization |
-| Read safe attachments (PDF, TXT, CSV, JSON, MD, DOCX, XLSX) | ✅ | Parent message re-checked first; extracted in memory + quarantined; `<= 10 MiB` |
-| Read image attachments (PNG, JPEG) | ⚙️ | Off by default (`allow_image_attachments = false`); magic-byte verified, dimension-capped, and re-encoded to PNG when enabled |
-| Create plain-text drafts | ✅ | `gmail.drafts.create` only; no recipients on new drafts; reply recipient derived server-side; sensitive text refused |
-| Send, delete, trash, or edit filters | ❌ | Excluded from OAuth scopes; refused by Google's API |
-| Read 2FA/OTP, password resets, magic links, drafts, or excluded-label mail | ❌ | Deterministic quarantine (EN + PT) + configurable Gmail `exclude_label` (default `No-LLM`) -> indistinguishable `not found` |
+| --- | --- | --- |
+| Search & read non-sensitive mail | ✅ Allowed | Live search via Google's Gmail MCP server; pre-LLM quarantine + sanitization |
+| Read safe attachments (PDF, TXT, CSV, JSON, MD, DOCX, XLSX) | ✅ Allowed | Parent message re-checked first; extracted in memory + quarantined; `<= 10 MiB` |
+| Read image attachments (PNG, JPEG) | ⚙️ Opt-in | Off by default (`allow_image_attachments = false`); magic-byte verified, dimension-capped, and re-encoded to PNG when enabled |
+| Create plain-text drafts | ✅ Allowed | `gmail.drafts.create` only; no recipients on new drafts; reply recipient derived server-side; sensitive text refused |
+| Send, delete, trash, or edit filters | ❌ Blocked | Excluded from OAuth scopes; refused by Google's API |
+| Read 2FA/OTP, password resets, magic links, drafts, or excluded-label mail | ❌ Blocked | Deterministic quarantine (EN + PT) + configurable Gmail `exclude_label` (default `No-LLM`) -> indistinguishable `not found` |
 
 ### Google Calendar
 
 | Capability | Status | Enforcement |
-| --- | :-: | --- |
-| List & read allowed calendars and events | ✅ | `calendar.readonly`; blocks excluded calendars by both display name and underlying calendar ID |
-| Suggest free meeting times | ⚙️ | Available via MCP (`calendar_suggest_time`); disabled automatically when `exclude_calendars` is set |
-| Create or delete events | ❌ | Disabled until Google offers a non-deleting Calendar write scope |
+| --- | --- | --- |
+| List & read allowed calendars and events | ✅ Allowed | `calendar.readonly`; blocks excluded calendars by both display name and underlying calendar ID |
+| Suggest free meeting times | ⚙️ Conditional | Available via MCP (`calendar_suggest_time`); disabled automatically when `exclude_calendars` is set |
+| Create or delete events | ❌ Blocked | Disabled until Google offers a non-deleting Calendar write scope |
 
 ### Planned services
 
