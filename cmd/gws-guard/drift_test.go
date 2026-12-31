@@ -258,13 +258,13 @@ func TestSocialPreviewPNGFresh(t *testing.T) {
 	}
 }
 
-func TestConfigKeysDocumentedInREADME(t *testing.T) {
+func TestConfigKeysDocumented(t *testing.T) {
 	rootDir := repoRoot(t)
-	readmeRaw, err := os.ReadFile(filepath.Join(rootDir, "README.md"))
+	cfgDocRaw, err := os.ReadFile(filepath.Join(rootDir, "docs/configuration.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	readmeText := string(readmeRaw)
+	cfgDocText := string(cfgDocRaw)
 
 	var parsed map[string]any
 	if _, err := toml.DecodeFile(filepath.Join(rootDir, "config.example.toml"), &parsed); err != nil {
@@ -272,8 +272,8 @@ func TestConfigKeysDocumentedInREADME(t *testing.T) {
 	}
 
 	checkKey := func(k string) {
-		if !strings.Contains(readmeText, "`"+k+"`") {
-			t.Errorf("config.example.toml key %q is not documented in README.md", k)
+		if !strings.Contains(cfgDocText, "`"+k+"`") {
+			t.Errorf("config.example.toml key %q is not documented in docs/configuration.md", k)
 		}
 	}
 	for k, v := range parsed {
