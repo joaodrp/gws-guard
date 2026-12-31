@@ -51,9 +51,9 @@ Anything `gws-guard` cannot make safe is excluded on purpose.
 | Suggest free meeting times | ⚙️ Conditional | Available via MCP (`calendar_suggest_time`); disabled automatically when `exclude_calendars` is set |
 | Create or delete events | ❌ Blocked | Disabled until Google offers a non-deleting Calendar write scope |
 
-### Planned services
+### Other Workspace services
 
-Google Drive, Docs, and Tasks are planned on the same security boundary. See [CONTRIBUTING.md](CONTRIBUTING.md) if you want to add a service.
+Additional Google Workspace services (such as Drive, Docs, Sheets, or Tasks) can plug into the same security boundary. See [CONTRIBUTING.md](CONTRIBUTING.md) if you want to add one.
 
 ## How it works
 
