@@ -53,3 +53,10 @@ Each `[accounts.<name>]` block defines independent policies, OAuth clients, and 
 | `GWS_GUARD_SOCKET` | Override daemon Unix socket path (same as `--socket`) |
 | `GWS_GUARD_ACCOUNT` | Default account name (same as `--account`) |
 | `<client_secret_env>` | OAuth client secret referenced by `client_secret_env` in `config.toml` |
+
+## Google Workspace org accounts (External data access)
+
+Personal `@gmail.com` accounts allow MCP reads without interactive approval. Google Workspace org accounts default to **Require user approval** for external-sender emails and calendars:
+
+- **Standard users:** Run `gws-guard approve --account <name> --service <gmail|calendar>` once in an interactive terminal and choose **Always allow this tool** (`ALLOW_TOOL_ALWAYS`, valid 90 days; review or revoke at `https://studio.workspace.google.com/settings`).
+- **Workspace admins:** Set **External data access -> Allow** under **Security -> API controls** (AI agent user review settings) in Google Admin Console to skip per-tool read approvals org-wide while keeping `gws-guard`'s local quarantine and read/draft limits active.
