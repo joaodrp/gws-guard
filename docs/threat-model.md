@@ -33,9 +33,9 @@ This document states what `gws-guard` protects against, what it assumes, and wha
 
 | Threat | Control | Enforcement layer |
 | --- | --- | --- |
-| Agent tries to send email, delete mail, or edit forwarding rules | Only `gmail.messages.readonly`, `gmail.labels.readonly`, and `gmail.drafts.create` are requested; exact scope allowlist verified via `tokeninfo` on auth, load, and refresh | Google API + `gws-guard` |
-| Agent tries to delete Calendar events | Calendar is strictly read-only (`calendar.readonly`); `calendar_create_event` is disabled | Google API + `gws-guard` |
-| Agent or container steals OAuth tokens from disk/env | Daemon runs under a dedicated OS user; agents only mount/dial the `0660` UDS socket | Linux OS permissions |
+| Agent tries to send email, delete mail, or edit forwarding rules | Only [`gmail.messages.readonly`, `gmail.labels.readonly`, and `gmail.drafts.create`](https://developers.google.com/workspace/gmail/api/auth/scopes) are requested; exact scope allowlist verified via `tokeninfo` on auth, load, and refresh | Google API + `gws-guard` |
+| Agent tries to delete Calendar events | Calendar is strictly read-only ([`calendar.readonly`](https://developers.google.com/workspace/calendar/api/auth)); `calendar_create_event` is disabled | Google API + `gws-guard` |
+| Agent or container steals OAuth tokens from disk/env | Optional `daemon` mode runs under a dedicated OS user; agents only mount/dial the `0660` UDS socket | Linux OS permissions |
 | Token substitution / wrong OAuth client | `tokeninfo` audience (`aud`) and stored `client_id` must match configured `client_id` | `gws-guard` (`auth.go`) |
 | Agent searches for 2FA codes, password resets, or `No-LLM` mail | `-label:No-LLM -in:drafts` injected server-side; auth/OTP query terms blocked; result counts stripped; search rate-limited | `gws-guard` (`gmail.go`, `quarantine.go`) |
 | Agent reads a 2FA/reset message directly by ID or thread | Full message (`messageFormat=FULL_CONTENT`) is fetched and classified before returning; quarantined items return indistinguishable `not found` (exit `4`) | `gws-guard` (`gmail.go`, `quarantine.go`) |
