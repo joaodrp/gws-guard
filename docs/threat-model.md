@@ -8,7 +8,7 @@ This document states what `gws-guard` protects against, what it assumes, and wha
 2. **Keep high-value auth material out of LLM context.** 2FA/OTP codes, password-reset links, magic sign-in URLs, account recovery codes, security alerts, drafts, and user-tagged `No-LLM` mail must never reach the model.
 3. **Isolate OAuth credentials from agent processes.** Agents (host tools or containers) must never have filesystem or environment access to OAuth refresh tokens or client secrets.
 4. **Minimize prompt-injection and secret-leakage surface.** Hidden HTML, invisible Unicode smuggling, tokenized URLs, and common secrets (API keys, JWTs, payment cards, IBANs) must be stripped or masked before reaching the model.
-5. **Avoid creating a new local data-exfiltration target.** No email database or decrypted attachment cache is stored on disk.
+5. **Avoid creating a new local data-exfiltration target.** No Google Workspace data (mail, attachments, calendar events, or files) is stored on disk.
 
 ## Trust boundaries
 
