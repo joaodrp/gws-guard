@@ -24,6 +24,42 @@ Connecting an AI agent directly to your inbox exposes 2FA codes, password-reset 
 
 Prompt rules ("please ignore sensitive emails") are not a security boundary. `gws-guard` enforces the boundary outside the model as a stateless proxy.
 
+## Highlights
+
+- 🔒 **Google-enforced write ceiling:** Requests only narrow read and draft-create OAuth scopes; Google's API itself refuses `send`, `delete`, and `trash`.
+- 🛡️ **Pre-LLM quarantine:** 2FA/OTP codes, password resets, magic links, recovery codes, security alerts (EN + PT), drafts, and `No-LLM` mail return an indistinguishable `not found` (exit `4`).
+- 🧱 **Jailed HTTP transport:** Outbound requests are pinned to exact canonical Google `/mcp/v1self` and Gmail attachment paths; redirects and arbitrary endpoints fail closed.
+- 🤖 **Dual frontend (MCP + CLI):** Run standard MCP (`gws-guard serve`) with zero daemon, or save context tokens with the [cli.style](https://cli.style/)-aligned CLI and [SKILL.md](skills/gws-guard/SKILL.md).
+- 👥 **Multi-account & isolated:** Separate policies, OAuth clients, and rate limits per account, with optional `daemon` mode (`0660` Unix socket) so bash-enabled agents and containers never touch your token files.
+- 🧩 **Extensible across Workspace:** Add Drive, Docs, or Tasks as a `core.ServiceGuard` and inherit the scope jail, sanitizer, rate limiter, and metadata-only audit log.
+
+## Capabilities
+
+Anything `gws-guard` cannot make safe is excluded on purpose.
+
+### Gmail
+
+| Capability | Status | Enforcement |
+| --- | :-: | --- |
+| Search & read non-sensitive mail | ✅ | Live search over `gmailmcp` `/mcp/v1self`; pre-LLM quarantine + sanitization |
+| Read safe attachments (PDF, TXT, CSV, JSON, MD, DOCX, XLSX) | ✅ | Parent re-checked first; in-memory extraction + quarantine; `<= 10 MiB` |
+| Read image attachments (PNG, JPEG) | ⚙️ | Off by default (`allow_image_attachments = false`); sniffed, bounded, re-encoded to PNG when enabled |
+| Create plain-text drafts | ✅ | `gmail.drafts.create` only; no recipients on new drafts; reply recipient derived server-side; sensitive text refused |
+| Send, delete, trash, or edit filters | ❌ | Excluded from OAuth scopes; refused by Google's API |
+| Read 2FA/OTP, password resets, magic links, `No-LLM`, drafts | ❌ | Deterministic quarantine (EN + PT) -> indistinguishable `not found` |
+
+### Google Calendar
+
+| Capability | Status | Enforcement |
+| --- | :-: | --- |
+| List & read allowed calendars and events | ✅ | `calendar.readonly`; paginated canonical ID allowlist blocks excluded calendars even by raw ID |
+| Suggest free meeting times | ⚙️ | Available via MCP (`calendar_suggest_time`); disabled automatically when `exclude_calendars` is set |
+| Create or delete events | ❌ | Disabled until Google offers a non-deleting Calendar write scope |
+
+### Planned services
+
+Google Drive, Docs, and Tasks share the same [`core.ServiceGuard`](#extending-to-new-google-services) boundary and can be added without changing the core proxy.
+
 ## How it works
 
 ```mermaid
@@ -43,27 +79,12 @@ flowchart LR
 
 `gws-guard` connects to Google's [`/mcp/v1self` self-mode endpoint](https://developers.google.com/workspace/guides/mcp-server-tools) (designed for headless proxies without interactive approval forms) and enforces four layers:
 
-1. **Server-enforced OAuth ceiling:** Requests only [`gmail.messages.readonly`, `gmail.labels.readonly`, `gmail.drafts.create`](https://developers.google.com/workspace/gmail/api/auth/scopes), and [`calendar.readonly`](https://developers.google.com/workspace/calendar/api/auth). Google's API rejects `send`, `delete`, `trash`, and filter edits even if `gws-guard` were compromised. Exact scopes and `client_id` audience are verified via Google's `tokeninfo` endpoint on login, load, and refresh.
-2. **Pre-LLM quarantine:** Live search injects `-label:No-LLM -in:drafts`, blocks auth/OTP queries, hides result counts, and classifies full message bodies before returning anything. 2FA/OTP codes, password resets, magic links, recovery codes, security alerts (EN + PT), `No-LLM` mail, drafts, and blocked senders/domains return an indistinguishable `not found` (exit `4`).
-3. **Content sanitization & safe attachments:** Strips hidden HTML (`display:none`, `font-size:0`, comments, `<script>`, `<style>`) and Unicode Tag smuggling (`U+E0000..U+E007F`), scrubs URL tokens, and masks API keys, JWTs, Luhn cards, and IBANs. Safe attachments (PDF, TXT, CSV, JSON, MD, DOCX, XLSX; `<= 10 MiB`) are extracted in memory and run through the same quarantine filter.
+1. **Server-enforced OAuth ceiling:** Requests only [`gmail.messages.readonly`, `gmail.labels.readonly`, `gmail.drafts.create`](https://developers.google.com/workspace/gmail/api/auth/scopes), and [`calendar.readonly`](https://developers.google.com/workspace/calendar/api/auth). Exact scopes and `client_id` audience are verified via Google's `tokeninfo` endpoint on login, load, and refresh.
+2. **Pre-LLM quarantine:** Live search injects `-label:No-LLM -in:drafts`, blocks auth/OTP queries, hides result counts, and classifies full message bodies (`messageFormat=FULL_CONTENT`) before returning a byte.
+3. **Content sanitization & safe attachments:** Strips hidden HTML (`display:none`, `font-size:0`, comments, `<script>`, `<style>`) and Unicode Tag smuggling (`U+E0000..U+E007F`), scrubs URL tokens, and masks API keys, JWTs, Luhn cards, and IBANs. Safe attachments are extracted in memory (`pdftotext` for PDF, stdlib XML for DOCX/XLSX) and run through the same quarantine filter.
 4. **Optional OS-level token isolation (`daemon` mode):** By default, `gws-guard serve` runs as a single stdio process. For containers or bash-enabled agents that could read local files, run `gws-guard daemon` under a separate OS user and expose only its `0660` Unix socket so agents can never read your OAuth tokens.
 
 See [docs/threat-model.md](docs/threat-model.md) for trust boundaries, threat-to-control mappings, and residual risks.
-
-## Capabilities
-
-Anything `gws-guard` cannot make safe is excluded on purpose.
-
-| Capability | Status | Enforcement |
-| --- | :-: | --- |
-| Search & read non-sensitive Gmail | ✅ | Live search over `gmailmcp` `/mcp/v1self`; pre-LLM quarantine + sanitization |
-| Read safe attachments (PDF, TXT, CSV, JSON, MD, DOCX, XLSX) | ✅ | Parent re-checked first; in-memory extraction + quarantine; `<= 10 MiB` |
-| Read image attachments (PNG, JPEG) | ⚙️ | Off by default (`allow_image_attachments = false`); sniffed, bounded, re-encoded to PNG when enabled |
-| Create plain-text Gmail drafts | ✅ | `gmail.drafts.create` only; no recipients on new drafts; reply recipient derived server-side; sensitive text refused |
-| Send, delete, trash, or edit Gmail filters | ❌ | Excluded from OAuth scopes; refused by Google's API |
-| Read 2FA/OTP, password resets, magic links, `No-LLM`, drafts | ❌ | Deterministic quarantine (EN + PT) -> indistinguishable `not found` |
-| List & read allowed Google Calendars / events | ✅ | `calendar.readonly`; paginated canonical ID allowlist blocks excluded calendars even by raw ID |
-| Create or delete Calendar events | ❌ | Disabled until Google offers a non-deleting Calendar write scope |
 
 ## Install
 
