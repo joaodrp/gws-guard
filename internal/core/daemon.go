@@ -9,10 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"golang.org/x/sys/unix"
 )
+
+const maxDaemonSessions = 64
 
 // ServeStdio runs the MCP server over stdin/stdout (zero-friction single-user mode).
 func ServeStdio(ctx context.Context, srv *mcp.Server) error {
@@ -25,7 +27,7 @@ func ServeUnixSocket(ctx context.Context, socketPath string, makeServer func(pee
 	if err := os.MkdirAll(filepath.Dir(socketPath), 0o750); err != nil {
 		return fmt.Errorf("create socket dir: %w", err)
 	}
-	// M6: Verify path is actually a Unix socket before removing stale socket.
+	// Verify path is actually a Unix socket before removing stale socket.
 	if info, err := os.Lstat(socketPath); err == nil {
 		if info.Mode()&os.ModeSocket == 0 {
 			return fmt.Errorf("refusing to remove non-socket path %s", socketPath)
@@ -53,11 +55,14 @@ func ServeUnixSocket(ctx context.Context, socketPath string, makeServer func(pee
 		return fmt.Errorf("chmod socket %s: %w", socketPath, err)
 	}
 
+	sctx, scancel := context.WithCancel(ctx)
+	defer scancel()
 	go func() {
-		<-ctx.Done()
+		<-sctx.Done()
 		_ = ln.Close()
 	}()
 
+	sem := make(chan struct{}, maxDaemonSessions)
 	var wg sync.WaitGroup
 	for {
 		conn, err := ln.Accept()
@@ -65,18 +70,37 @@ func ServeUnixSocket(ctx context.Context, socketPath string, makeServer func(pee
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				break
 			}
+			time.Sleep(50 * time.Millisecond)
 			continue
 		}
-		peerUID := readPeerUID(conn)
+		peerUID, knownUID := readPeerUID(conn)
+		var uidPtr *int
+		if knownUID {
+			uidPtr = IntPtr(peerUID)
+		}
+		select {
+		case sem <- struct{}{}:
+		default:
+			audit.Log(AuditEvent{
+				Service: "daemon",
+				Tool:    "connect",
+				Outcome: "rejected",
+				Reason:  "max_sessions_exceeded",
+				PeerUID: uidPtr,
+			})
+			_ = conn.Close()
+			continue
+		}
 		audit.Log(AuditEvent{
 			Service: "daemon",
 			Tool:    "connect",
 			Outcome: "accepted",
-			PeerUID: peerUID,
+			PeerUID: uidPtr,
 		})
 		wg.Add(1)
 		go func(c net.Conn, uid int) {
 			defer wg.Done()
+			defer func() { <-sem }()
 			defer c.Close()
 			srv := makeServer(uid)
 			_ = srv.Run(ctx, &mcp.IOTransport{Reader: c, Writer: c})
@@ -86,28 +110,15 @@ func ServeUnixSocket(ctx context.Context, socketPath string, makeServer func(pee
 	return nil
 }
 
-func readPeerUID(conn net.Conn) int {
-	uc, ok := conn.(*net.UnixConn)
-	if !ok {
-		return -1
-	}
-	raw, err := uc.SyscallConn()
-	if err != nil {
-		return -1
-	}
-	uid := -1
-	_ = raw.Control(func(fd uintptr) {
-		cred, err := unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
-		if err == nil && cred != nil {
-			uid = int(cred.Uid)
-		}
-	})
-	return uid
+// ConnectUnixSocket bridges stdin/stdout to a running gws-guard Unix domain socket daemon.
+// Used as the thin, unprivileged stdio adapter for containers and CLI/MCP agents.
+func ConnectUnixSocket(ctx context.Context, socketPath string) error {
+	return ConnectUnixSocketIO(ctx, socketPath, os.Stdin, os.Stdout)
 }
 
-// ConnectUnixSocket bridges stdin/stdout to a running gws-guard Unix domain socket daemon.
-// Used as the thin, unprivileged stdio adapter inside OpenBot's container or Hermes.
-func ConnectUnixSocket(ctx context.Context, socketPath string) error {
+// ConnectUnixSocketIO bridges an arbitrary reader/writer pair to a gws-guard UDS daemon.
+// On input EOF it half-closes the write side of the socket and continues draining responses.
+func ConnectUnixSocketIO(ctx context.Context, socketPath string, in io.Reader, out io.Writer) error {
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unix", socketPath)
 	if err != nil {
@@ -115,29 +126,31 @@ func ConnectUnixSocket(ctx context.Context, socketPath string) error {
 	}
 	defer conn.Close()
 
+	bctx, bcancel := context.WithCancel(ctx)
+	defer bcancel()
 	go func() {
-		<-ctx.Done()
+		<-bctx.Done()
 		_ = conn.Close()
 	}()
 
-	errCh := make(chan error, 2)
 	go func() {
-		_, err := io.Copy(conn, os.Stdin)
+		_, _ = io.Copy(conn, in)
 		if uc, ok := conn.(*net.UnixConn); ok {
 			_ = uc.CloseWrite()
 		}
-		errCh <- err
 	}()
+
+	readErrCh := make(chan error, 1)
 	go func() {
-		_, err := io.Copy(os.Stdout, conn)
-		errCh <- err
+		_, err := io.Copy(out, conn)
+		readErrCh <- err
 	}()
 
 	select {
 	case <-ctx.Done():
 		return nil
-	case err := <-errCh:
-		if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+	case err := <-readErrCh:
+		if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
 			return nil
 		}
 		return err

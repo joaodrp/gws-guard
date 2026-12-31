@@ -1,15 +1,19 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zalando/go-keyring"
 	"golang.org/x/oauth2"
@@ -411,5 +415,46 @@ func TestMCPAccountUpstreamCallToolValidationAndErrors(t *testing.T) {
 	mode = "malformed_payload"
 	if _, err := up.CallTool(context.Background(), "search_threads", nil); err == nil || !strings.Contains(err.Error(), "malformed") {
 		t.Fatalf("expected malformed payload error, got %v", err)
+	}
+}
+
+func TestConnectUnixSocketDrainsResponseAfterStdinEOF(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "bridge.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		req, _ := io.ReadAll(conn)
+		time.Sleep(30 * time.Millisecond)
+		_, _ = conn.Write([]byte("echo:" + string(req)))
+	}()
+
+	var out bytes.Buffer
+	if err := ConnectUnixSocketIO(context.Background(), sock, strings.NewReader("hello-mcp"), &out); err != nil {
+		t.Fatalf("ConnectUnixSocketIO failed: %v", err)
+	}
+	if out.String() != "echo:hello-mcp" {
+		t.Fatalf("expected drained response after stdin EOF, got %q", out.String())
+	}
+}
+
+func TestAuditLoggerPreservesUIDZero(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.jsonl")
+	l := NewAuditLogger(p)
+	l.Log(AuditEvent{Service: "daemon", Tool: "connect", Outcome: "accepted", PeerUID: IntPtr(0)})
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"peer_uid":0`) {
+		t.Fatalf("expected peer_uid:0 in audit log, got %q", string(raw))
 	}
 }
