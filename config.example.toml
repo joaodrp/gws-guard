@@ -5,7 +5,7 @@
 
 data_dir = "~/.local/state/gws-guard"
 audit_log_path = "~/.local/state/gws-guard/audit.jsonl"
-socket_path = "~/.local/state/gws-guard/gws-guard.sock"
+socket_path = "~/.local/state/gws-guard/run/gws-guard.sock"
 token_store = "auto" # "auto" (OS keychain with 0600 file fallback), "keyring", or "file"
 
 [accounts.personal]

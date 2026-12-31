@@ -106,7 +106,7 @@ func (c *Config) applyDefaultsAndValidate() error {
 		c.AuditLogPath = expandHome(c.AuditLogPath, home)
 	}
 	if c.SocketPath == "" {
-		c.SocketPath = filepath.Join(c.DataDir, "gws-guard.sock")
+		c.SocketPath = filepath.Join(c.DataDir, "run", "gws-guard.sock")
 	} else {
 		c.SocketPath = expandHome(c.SocketPath, home)
 	}

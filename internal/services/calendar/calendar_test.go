@@ -187,34 +187,21 @@ func TestCalendarGuardPrimaryFallbackOnlyWhenNoExclusions(t *testing.T) {
 		t.Fatalf("expected primary fallback events, got %+v err=%v", evs, err)
 	}
 
-	// 2. Display-name exclusions ("Private", "No-LLM") that do NOT match primary summary:
-	//    primary is allowed, while any secondary/opaque ID stays strictly blocked.
-	exclNameCfg := &core.Config{
-		Accounts: map[string]*core.AccountConfig{
-			"business": {Calendar: &core.CalendarPolicy{Enabled: true, ExcludeCalendars: []string{"Private", "No-LLM"}, MaxEvents: 25}},
-		},
-	}
-	up2 := &listCalsOnlyDLPMock{}
-	g2 := NewGuard(exclNameCfg, up2, nil, core.NewRateLimiter())
-	if _, evs, err := g2.handleListEvents(ctx, nil, ListEventsIn{Account: "business", CalendarID: "primary"}); err != nil || len(evs.Events) != 1 {
-		t.Fatalf("expected primary events allowed when primary summary != Private/No-LLM, got %+v err=%v", evs, err)
-	}
-	if _, _, err := g2.handleListEvents(ctx, nil, ListEventsIn{Account: "business", CalendarID: "opaque_priv@group.calendar.google.com"}); err == nil {
-		t.Fatal("expected non-primary calendar ID to remain strictly blocked in primary fallback mode")
-	}
-
-	// 3. Email/ID exclusion or explicit primary exclusion: MUST stay fail-closed and never probe list_events.
-	exclIDCfg := &core.Config{
-		Accounts: map[string]*core.AccountConfig{
-			"business": {Calendar: &core.CalendarPolicy{Enabled: true, ExcludeCalendars: []string{"user@company.example"}, MaxEvents: 25}},
-		},
-	}
-	up3 := &listCalsOnlyDLPMock{}
-	g3 := NewGuard(exclIDCfg, up3, nil, core.NewRateLimiter())
-	if _, _, err := g3.handleListEvents(ctx, nil, ListEventsIn{Account: "business", CalendarID: "primary"}); err == nil || !strings.Contains(err.Error(), "gws-guard approve --account business --service calendar") {
-		t.Fatalf("expected fail-closed approval error when email/ID exclusion is set, got %v", err)
-	}
-	if up3.listEventsCalls != 0 {
-		t.Fatalf("expected 0 list_events calls when fail-closed on email exclusion, got %d", up3.listEventsCalls)
+	// 2. Any exclude_calendars configured (display name OR opaque ID): MUST stay strictly fail-closed
+	//    and never probe list_events (prevents opaque-ID or sanitized-summary bypasses).
+	for _, ex := range [][]string{{"Private", "No-LLM"}, {"opaque_cal_id"}, {"user@company.example"}} {
+		exclCfg := &core.Config{
+			Accounts: map[string]*core.AccountConfig{
+				"business": {Calendar: &core.CalendarPolicy{Enabled: true, ExcludeCalendars: ex, MaxEvents: 25}},
+			},
+		}
+		upEx := &listCalsOnlyDLPMock{}
+		gEx := NewGuard(exclCfg, upEx, nil, core.NewRateLimiter())
+		if _, _, err := gEx.handleListEvents(ctx, nil, ListEventsIn{Account: "business", CalendarID: "primary"}); err == nil || !strings.Contains(err.Error(), "gws-guard approve --account business --service calendar") {
+			t.Fatalf("ex=%v: expected fail-closed approval error, got %v", ex, err)
+		}
+		if upEx.listEventsCalls != 0 {
+			t.Fatalf("ex=%v: expected 0 list_events calls when fail-closed, got %d", ex, upEx.listEventsCalls)
+		}
 	}
 }

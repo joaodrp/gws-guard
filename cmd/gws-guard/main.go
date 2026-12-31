@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -736,6 +737,8 @@ func buildGuards(ctx context.Context, cfg *core.Config, audit *core.AuditLogger)
 	}, nil
 }
 
+var approveRunRe = regexp.MustCompile(`^Google Workspace MCP (?:withheld results \(DATA_PROTECTION_POLICY\)|blocked Calendar access \(DLP/approval required\)); run: gws-guard approve --account ([A-Za-z0-9_.-]+) --service (gmail|calendar)$`)
+
 func classifyError(err error) *cliError {
 	var ce *cliError
 	if errors.As(err, &ce) {
@@ -750,14 +753,14 @@ func classifyError(err error) *cliError {
 		return &cliError{Code: "INVALID_USAGE", ExitCode: exitUsage, Message: msg, Run: "gws-guard --help"}
 	case strings.Contains(low, "not found"):
 		return &cliError{Code: "NOT_FOUND", ExitCode: exitNotFound, Message: msg}
-	case strings.Contains(low, "data_protection_policy") ||
-		strings.Contains(low, "dlp/approval required") ||
-		strings.Contains(low, "gws-guard approve --account "):
-		runCmd := "gws-guard approve"
-		if idx := strings.Index(msg, "gws-guard approve "); idx >= 0 {
-			runCmd = strings.TrimSpace(msg[idx:])
+	case approveRunRe.MatchString(msg):
+		m := approveRunRe.FindStringSubmatch(msg)
+		return &cliError{
+			Code:     "APPROVAL_REQUIRED",
+			ExitCode: exitAuth,
+			Message:  msg,
+			Run:      fmt.Sprintf("gws-guard approve --account %s --service %s", m[1], m[2]),
 		}
-		return &cliError{Code: "APPROVAL_REQUIRED", ExitCode: exitAuth, Message: msg, Run: runCmd}
 	case strings.Contains(low, "oauth") || strings.Contains(low, "scope") || strings.Contains(low, "token"):
 		return &cliError{Code: "AUTH_ERROR", ExitCode: exitAuth, Message: msg, Run: "gws-guard doctor"}
 	default:
@@ -787,24 +790,38 @@ func writeJSON(w interface{ Write([]byte) (int, error) }, v any) error {
 	return err
 }
 
-func startLineReader(r io.Reader) <-chan string {
-	ch := make(chan string, 1)
+type promptLine struct {
+	text string
+	err  error
+}
+
+func startLineReader(r io.Reader) <-chan promptLine {
+	ch := make(chan promptLine, 1)
 	go func() {
 		defer close(ch)
 		sc := bufio.NewScanner(r)
 		for sc.Scan() {
-			ch <- sc.Text()
+			ch <- promptLine{text: sc.Text()}
+		}
+		if err := sc.Err(); err != nil {
+			ch <- promptLine{err: err}
 		}
 	}()
 	return ch
 }
 
-func readPromptLine(ctx context.Context, lines <-chan string) (string, bool, error) {
+func readPromptLine(ctx context.Context, lines <-chan promptLine) (string, bool, error) {
 	select {
 	case <-ctx.Done():
 		return "", false, ctx.Err()
-	case line, ok := <-lines:
-		return line, ok, nil
+	case item, ok := <-lines:
+		if !ok {
+			return "", false, nil
+		}
+		if item.err != nil {
+			return "", false, item.err
+		}
+		return item.text, true, nil
 	}
 }
 

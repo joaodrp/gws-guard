@@ -13,7 +13,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/oauth2"
 )
 
@@ -159,7 +158,7 @@ func (u *MCPAccountUpstream) CallTool(ctx context.Context, tool string, args map
 	if isErr, _ := resObj["isError"].(bool); isErr {
 		return nil, classifyUpstreamErrorText(extractTextFromResult(resObj))
 	}
-	return extractJSONPayloadFromResult(resObj), nil
+	return extractJSONPayloadFromResult(resObj)
 }
 
 // ErrDataProtectionPolicy indicates Google's Workspace MCP server blocked a
@@ -173,17 +172,6 @@ func classifyUpstreamErrorText(text string) error {
 		strings.Contains(low, "data_protection_policy") ||
 		strings.Contains(low, "missingrequiredclientcapability") {
 		return ErrDataProtectionPolicy
-	}
-	return errors.New("upstream MCP tool returned error")
-}
-
-func classifyUpstreamToolError(res *mcp.CallToolResult) error {
-	for _, c := range res.Content {
-		if tc, ok := c.(*mcp.TextContent); ok {
-			if err := classifyUpstreamErrorText(tc.Text); errors.Is(err, ErrDataProtectionPolicy) {
-				return err
-			}
-		}
 	}
 	return errors.New("upstream MCP tool returned error")
 }

@@ -308,6 +308,10 @@ func (g *Guard) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in Sea
 			"messageFormat": "FULL_CONTENT",
 		})
 		if err != nil {
+			if errors.Is(err, core.ErrDataProtectionPolicy) {
+				g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_search", Outcome: "blocked", Reason: "data_protection_policy"})
+				return nil, SearchOut{}, gmailApprovalRequiredErr(in.Account)
+			}
 			continue
 		}
 		msgs, err := extractThreadMessages(tRaw, pol.AllowImageAttachments)
@@ -358,6 +362,10 @@ func (g *Guard) handleGetMessage(ctx context.Context, _ *mcp.CallToolRequest, in
 		"messageFormat": "FULL_CONTENT",
 	})
 	if err != nil {
+		if errors.Is(err, core.ErrDataProtectionPolicy) {
+			g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_get_message", Outcome: "blocked", Reason: "data_protection_policy"})
+			return nil, SanitizedMessage{}, gmailApprovalRequiredErr(in.Account)
+		}
 		return nil, SanitizedMessage{}, errors.New(errNotFound)
 	}
 	pm, ok := parseMessageMap(raw, pol.AllowImageAttachments)
@@ -388,6 +396,10 @@ func (g *Guard) handleGetThread(ctx context.Context, _ *mcp.CallToolRequest, in 
 		"messageFormat": "FULL_CONTENT",
 	})
 	if err != nil {
+		if errors.Is(err, core.ErrDataProtectionPolicy) {
+			g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_get_thread", Outcome: "blocked", Reason: "data_protection_policy"})
+			return nil, SanitizedThread{}, gmailApprovalRequiredErr(in.Account)
+		}
 		return nil, SanitizedThread{}, errors.New(errNotFound)
 	}
 	msgs, err := extractThreadMessages(raw, pol.AllowImageAttachments)
@@ -431,6 +443,10 @@ func (g *Guard) handleGetAttachment(ctx context.Context, _ *mcp.CallToolRequest,
 		"messageFormat": "FULL_CONTENT",
 	})
 	if err != nil {
+		if errors.Is(err, core.ErrDataProtectionPolicy) {
+			g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_get_attachment", Outcome: "blocked", Reason: "data_protection_policy"})
+			return nil, AttachmentContent{}, gmailApprovalRequiredErr(in.Account)
+		}
 		return nil, AttachmentContent{}, errors.New(errNotFound)
 	}
 	pm, ok := parseMessageMap(raw, pol.AllowImageAttachments)
@@ -688,6 +704,10 @@ func extractThreadIDs(raw map[string]any) []string {
 		}
 	}
 	return out
+}
+
+func gmailApprovalRequiredErr(account string) error {
+	return fmt.Errorf("Google Workspace MCP withheld results (DATA_PROTECTION_POLICY); run: gws-guard approve --account %s --service gmail", account)
 }
 
 func hasDataProtectionOmission(raw map[string]any) bool {
