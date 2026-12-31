@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -21,6 +22,7 @@ import (
 	"github.com/zalando/go-keyring"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
+	"golang.org/x/term"
 )
 
 const keyringService = "gws-guard"
@@ -372,7 +374,31 @@ func RunPKCEAuthFlow(ctx context.Context, store *TokenStore, account, service, c
 		oauth2.SetAuthURLParam("code_challenge_method", "S256"),
 		oauth2.SetAuthURLParam("include_granted_scopes", "false"),
 	)
-	fmt.Fprintf(os.Stderr, "\nOpen this URL to authorize %s (%s):\n\n  %s\n\nWaiting for callback...\n", account, service, authURL)
+	interactive := term.IsTerminal(int(os.Stdin.Fd()))
+	if interactive {
+		fmt.Fprintf(os.Stderr, "\nOpen this URL to authorize %s (%s):\n\n  %s\n\nWaiting for localhost callback (or paste the redirected http://127.0.0.1:... URL and press Enter):\n", account, service, authURL)
+		go func() {
+			sc := bufio.NewScanner(os.Stdin)
+			for sc.Scan() {
+				line := strings.TrimSpace(sc.Text())
+				if line == "" {
+					continue
+				}
+				parsedCode, perr := parseOAuthCallbackURL(line, state)
+				if perr != nil {
+					fmt.Fprintf(os.Stderr, "Invalid callback URL (%v) — paste the full redirected URL or press Ctrl-C:\n", perr)
+					continue
+				}
+				select {
+				case codeCh <- parsedCode:
+				default:
+				}
+				return
+			}
+		}()
+	} else {
+		fmt.Fprintf(os.Stderr, "\nOpen this URL to authorize %s (%s):\n\n  %s\n\nWaiting for callback...\n", account, service, authURL)
+	}
 
 	var code string
 	select {
@@ -406,6 +432,27 @@ func RunPKCEAuthFlow(ctx context.Context, store *TokenStore, account, service, c
 		return nil, err
 	}
 	return st, nil
+}
+
+// parseOAuthCallbackURL extracts and validates the OAuth authorization code and CSRF state
+// from a pasted loopback redirect URL (for remote/SSH auth sessions).
+func parseOAuthCallbackURL(rawURL, expectedState string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.RawQuery == "" {
+		return "", errors.New("expected full redirect URL containing query parameters")
+	}
+	q := u.Query()
+	if e := q.Get("error"); e != "" {
+		return "", fmt.Errorf("OAuth error: %s", e)
+	}
+	if q.Get("state") != expectedState {
+		return "", errors.New("OAuth state mismatch")
+	}
+	code := q.Get("code")
+	if code == "" {
+		return "", errors.New("missing OAuth code")
+	}
+	return code, nil
 }
 
 // verifyTokenInfo sends the access token in a POST form body (never in the URL, M1)

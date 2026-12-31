@@ -125,6 +125,8 @@ gws-guard auth --account personal --service calendar
 gws-guard doctor --json
 ```
 
+On a remote/SSH machine where the browser cannot reach `127.0.0.1`, copy the redirected `http://127.0.0.1:...` URL from your browser's address bar and paste it into the waiting terminal.
+
 ### 4. Connect your agents
 
 #### Direct stdio (default: zero daemon, zero socket)
