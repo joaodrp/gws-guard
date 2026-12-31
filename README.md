@@ -1,14 +1,17 @@
 <div align="center">
 
-# gws-guard
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+  <img alt="gws-guard — Guarded Google Workspace MCP and CLI proxy for AI agents" width="320" src="docs/assets/logo-light.svg">
+</picture>
 
-**Give AI agents your Gmail and Google Calendar without handing them your 2FA codes, password resets, or send button.**
+**Give AI agents Google Workspace access without handing them your 2FA codes, password resets, or send button.**
 
 [![CI](https://github.com/joaodrp/gws-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/joaodrp/gws-guard/actions/workflows/ci.yml)
 [![Go](https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white)](go.mod)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Hardened Google Workspace MCP proxy and CLI in Go. Built on Google's official `/mcp/v1self` servers.
+Hardened Google Workspace MCP proxy and CLI in Go (Gmail &amp; Calendar today, extensible to Drive, Docs, and Tasks). Built on Google's official `/mcp/v1self` servers.
 
 </div>
 
@@ -47,6 +50,8 @@ Every call passes through four independent walls:
 2. **Agents never touch tokens.** Run `gws-guard daemon` under a dedicated Linux user ([deploy/gws-guard.service](deploy/gws-guard.service)) and expose only the `0660` Unix domain socket. Agents connect via `gws-guard connect` (MCP) or `gws-guard gmail|calendar ...` (CLI).
 3. **Sensitive mail disappears before the LLM sees it.** Live search injects `-label:No-LLM -in:drafts`, blocks auth/OTP search terms, hides result counts, and classifies full message bodies before returning a single byte. 2FA/OTP codes, password resets, magic links, recovery codes, security alerts (EN + PT), `No-LLM`-labeled mail, drafts, and blocked senders/domains return an indistinguishable `not found` (exit `4`).
 4. **Everything that gets through is scrubbed.** Hidden HTML (`display:none`, `font-size:0`, comments, `<script>`, `<style>`), zero-width and Unicode Tag smuggling (`U+E0000..U+E007F`), URL query/fragment/high-entropy path tokens, API keys, JWTs, Luhn card numbers, and IBANs are stripped or masked before output.
+
+See the full [Threat Model](docs/threat-model.md) for trust boundaries, threat-to-control mappings, and residual risks.
 
 ## Demo
 

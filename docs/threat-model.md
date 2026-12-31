@@ -1,0 +1,60 @@
+# Threat Model
+
+This document states what `gws-guard` protects against, what it assumes, and what it deliberately does not attempt to solve.
+
+## Security goals
+
+1. **Prevent unauthorized account mutations.** An AI agent -- even one fully hijacked by prompt injection -- must not be able to send email, delete/trash messages, modify Gmail filters/forwarding, or delete Google Calendar events.
+2. **Keep high-value auth material out of LLM context.** 2FA/OTP codes, password-reset links, magic sign-in URLs, account recovery codes, security alerts, drafts, and user-tagged `No-LLM` mail must never reach the model.
+3. **Isolate OAuth credentials from agent processes.** Agents (host tools or containers) must never have filesystem or environment access to OAuth refresh tokens or client secrets.
+4. **Minimize prompt-injection and secret-leakage surface.** Hidden HTML, invisible Unicode smuggling, tokenized URLs, and common secrets (API keys, JWTs, payment cards, IBANs) must be stripped or masked before reaching the model.
+5. **Avoid creating a new local data-exfiltration target.** No email database or decrypted attachment cache is stored on disk.
+
+## Trust boundaries
+
+```text
+[ Untrusted: Email & Calendar Content ]
+                 |
+                 v
+[ Google Official MCP (/mcp/v1self) ]  <-- Server-enforced OAuth scope ceiling
+                 |
+                 v
+[ Trusted TCB: gws-guard daemon ]      <-- Dedicated OS user, holds 0600 tokens,
+                 |                         enforces quarantine, sanitization,
+                 |                         jailed HTTP transport, rate limits
+                 v
+[ 0660 Unix Domain Socket ]            <-- OS peer-UID boundary (no tokens)
+                 |
+                 v
+[ Semi-trusted: AI Agent / Container ] <-- Can be steered by prompt injection
+```
+
+## Defenses by threat
+
+| Threat | Control | Enforcement layer |
+| --- | --- | --- |
+| Agent tries to send email, delete mail, or edit forwarding rules | Only `gmail.messages.readonly`, `gmail.labels.readonly`, and `gmail.drafts.create` are requested; exact scope allowlist verified via `tokeninfo` on auth, load, and refresh | Google API + `gws-guard` |
+| Agent tries to delete Calendar events | Calendar is strictly read-only (`calendar.readonly`); `calendar_create_event` is disabled | Google API + `gws-guard` |
+| Agent or container steals OAuth tokens from disk/env | Daemon runs under a dedicated OS user; agents only mount/dial the `0660` UDS socket | Linux OS permissions |
+| Token substitution / wrong OAuth client | `tokeninfo` audience (`aud`) and stored `client_id` must match configured `client_id` | `gws-guard` (`auth.go`) |
+| Agent searches for 2FA codes, password resets, or `No-LLM` mail | `-label:No-LLM -in:drafts` injected server-side; auth/OTP query terms blocked; result counts stripped; search rate-limited | `gws-guard` (`gmail.go`, `quarantine.go`) |
+| Agent reads a 2FA/reset message directly by ID or thread | Full message (`messageFormat=FULL_CONTENT`) is fetched and classified before returning; quarantined items return indistinguishable `not found` (exit `4`) | `gws-guard` (`gmail.go`, `quarantine.go`) |
+| Malformed upstream payload bypasses label/quarantine checks | Policy-bearing fields (`labels`, `labelIds`, `messages`, exclude label ID) are type-checked and fail closed | `gws-guard` (`gmail.go`) |
+| Agent reads an excluded private Calendar by opaque ID | Paginated `list_calendars` builds a canonical permitted ID set (resolving `primary` to canonical email ID); `suggest_time` disabled when exclusions exist | `gws-guard` (`calendar.go`) |
+| Prompt injection in hidden HTML or Unicode Tag characters | `<script>`, `<style>`, comments, `display:none`, `visibility:hidden`, `opacity:0`, `font-size:0`, zero-width chars, and `U+E0000..U+E007F` stripped; HTML parse errors fail closed | `gws-guard` (`sanitize.go`) |
+| Backup-code PDF or malicious attachment | Parent message re-checked first; MIME + extension allowlist; binary-in-text rejected; `pdftotext` bounded by 15s timeout, output cap, and 4-slot semaphore; extracted text runs through quarantine + secret filter; images disabled by default and re-encoded to PNG when enabled | `gws-guard` (`attachments.go`) |
+| Agent exfiltrates secrets via Gmail draft | Drafts are plain-text only; new drafts have zero recipients; reply recipients derived server-side from non-quarantined parent; subject + body checked against quarantine, auth URLs, and secret masks | `gws-guard` (`gmail.go`) |
+| SSRF / redirect to non-Google or legacy write endpoints | `JailedTransport` pins exact HTTPS host + canonical path + HTTP method and disables redirects | `gws-guard` (`upstream.go`) |
+| Sensitive query/draft text in `ps` or shell history | CLI supports `--query-stdin` and `--body -` (stdin) | `gws-guard` (`cli.go`) |
+
+## Residual risks and non-goals
+
+- **Novel or obfuscated OTP phrasing:** Deterministic regexes (EN + PT) catch standard 2FA, password-reset, magic-link, and security-alert formats, plus sender/domain lists and `No-LLM` labels, but cannot guarantee 100% recall on arbitrary phrasing in every language. Tagging sensitive senders with a Gmail filter -> `No-LLM` label provides a hard deterministic backstop.
+- **Prompt injection in visible plain text:** Sanitization removes hidden HTML and invisible Unicode smuggling, not visible natural-language instructions. The security model assumes the LLM *can* be prompt-injected by visible text, which is why blast radius is capped by read-only + draft-only scopes and pre-LLM quarantine.
+- **Host root compromise:** If an attacker has root on the host running `gws-guard daemon`, they can read the daemon's token store. `gws-guard` isolates unprivileged agent processes and containers, not host root.
+- **Malicious Google upstream:** `gws-guard` trusts Google's official `/mcp/v1self` servers to enforce OAuth scopes and return accurate message metadata.
+- **Draft spam:** An agent with `allow_drafts = true` can create plain-text drafts up to `draft_rate_per_minute` (default `6/min`). It cannot send them.
+
+## Reporting security issues
+
+If you find a quarantine bypass, scope-jail bypass, or parser bug, please open a private security advisory on GitHub instead of a public issue.
