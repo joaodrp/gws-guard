@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -312,12 +313,30 @@ func newDoctorCmd(opts *globalOpts) *cobra.Command {
 					fmt.Fprintf(cmd.OutOrStdout(), "OK\t%s/%s\t%s\n", name, svc, strings.Join(st.GrantedScopes, ","))
 				}
 			}
+			anyAttachments := false
 			for name, acc := range cfg.Accounts {
 				if acc.Gmail != nil && acc.Gmail.Enabled {
+					if acc.Gmail.AllowAttachments {
+						anyAttachments = true
+					}
 					check(name, "gmail", gmail.RequiredScopes(acc.Gmail), acc.Gmail.ClientID)
 				}
 				if acc.Calendar != nil && acc.Calendar.Enabled {
 					check(name, "calendar", calendar.RequiredScopes(acc.Calendar), acc.Calendar.ClientID)
+				}
+			}
+			if anyAttachments {
+				if bin, err := exec.LookPath("pdftotext"); err != nil {
+					msg := "pdftotext not found (install poppler for PDF attachments: brew install poppler / apt install poppler-utils / pacman -S poppler)"
+					results = append(results, checkResult{Account: "deps", Service: "pdftotext", Status: "warn", Error: msg})
+					if !opts.jsonOut {
+						fmt.Fprintf(cmd.ErrOrStderr(), "WARN\tdeps/pdftotext\t%s\n", msg)
+					}
+				} else {
+					results = append(results, checkResult{Account: "deps", Service: "pdftotext", Status: "ok"})
+					if !opts.jsonOut {
+						fmt.Fprintf(cmd.OutOrStdout(), "OK\tdeps/pdftotext\t%s\n", bin)
+					}
 				}
 			}
 			if opts.jsonOut {
