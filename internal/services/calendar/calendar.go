@@ -156,7 +156,8 @@ type SuggestTimeIn struct {
 }
 
 type SuggestTimeOut struct {
-	TimeSlots []map[string]any `json:"time_slots"`
+	TimeSlots        []map[string]any `json:"time_slots"`
+	OmittedAttendees []string         `json:"omitted_attendees,omitempty"`
 }
 
 type CreateEventIn struct {
@@ -183,7 +184,8 @@ func (g *Guard) handleListAccounts(_ context.Context, _ *mcp.CallToolRequest, _ 
 	sort.Strings(names)
 	out := ListAccountsOut{Accounts: make([]AccountSummary, 0, len(names))}
 	for _, n := range names {
-		out.Accounts = append(out.Accounts, AccountSummary{Account: n, AllowWrites: g.accounts[n].AllowWrites})
+		// Report effective write capability (always false until Google adds a non-deleting Calendar scope).
+		out.Accounts = append(out.Accounts, AccountSummary{Account: n, AllowWrites: false})
 	}
 	return nil, out, nil
 }
@@ -192,6 +194,10 @@ func (g *Guard) handleListCalendars(ctx context.Context, _ *mcp.CallToolRequest,
 	pol, err := g.policyFor(in.Account)
 	if err != nil {
 		return nil, ListCalendarsOut{}, err
+	}
+	if !g.limiter.Allow("calendar:"+in.Account+":read", 60) {
+		g.audit.Log(core.AuditEvent{Service: "calendar", Account: in.Account, Tool: "calendar_list_calendars", Outcome: "rate_limited"})
+		return nil, ListCalendarsOut{}, errors.New("calendar rate limit exceeded; try again shortly")
 	}
 	cals, err := g.resolveAllowedCalendars(ctx, in.Account, pol)
 	if err != nil {
@@ -209,6 +215,10 @@ func (g *Guard) handleListEvents(ctx context.Context, _ *mcp.CallToolRequest, in
 	pol, err := g.policyFor(in.Account)
 	if err != nil {
 		return nil, ListEventsOut{}, err
+	}
+	if !g.limiter.Allow("calendar:"+in.Account+":read", 60) {
+		g.audit.Log(core.AuditEvent{Service: "calendar", Account: in.Account, Tool: "calendar_list_events", Outcome: "rate_limited"})
+		return nil, ListEventsOut{}, errors.New("calendar rate limit exceeded; try again shortly")
 	}
 	calID, err := g.resolveAndCheckCalendar(ctx, in.Account, pol, in.CalendarID)
 	if err != nil {
@@ -318,11 +328,38 @@ func (g *Guard) handleSuggestTime(ctx context.Context, _ *mcp.CallToolRequest, i
 	slots := make([]map[string]any, 0, len(arr))
 	for _, s := range arr {
 		if m, ok := s.(map[string]any); ok {
-			slots = append(slots, m)
+			slots = append(slots, sanitizeSlotMap(m))
+		}
+	}
+	var omitted []string
+	if oa, ok := raw["omittedAttendees"].([]any); ok {
+		for _, item := range oa {
+			if s, ok := item.(string); ok && s != "" {
+				omitted = append(omitted, core.SanitizeText(s))
+			} else if m, ok := item.(map[string]any); ok {
+				if e := strField(m, "email", "id", "reason"); e != "" {
+					omitted = append(omitted, core.SanitizeText(e))
+				}
+			}
 		}
 	}
 	g.audit.Log(core.AuditEvent{Service: "calendar", Account: in.Account, Tool: "calendar_suggest_time", Outcome: "ok", Count: len(slots)})
-	return nil, SuggestTimeOut{TimeSlots: slots}, nil
+	return nil, SuggestTimeOut{TimeSlots: slots, OmittedAttendees: omitted}, nil
+}
+
+func sanitizeSlotMap(m map[string]any) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		switch tv := v.(type) {
+		case string:
+			out[k] = core.SanitizeText(tv)
+		case map[string]any:
+			out[k] = sanitizeSlotMap(tv)
+		default:
+			out[k] = v
+		}
+	}
+	return out
 }
 
 func (g *Guard) handleCreateEvent(_ context.Context, _ *mcp.CallToolRequest, _ CreateEventIn) (*mcp.CallToolResult, CreateEventOut, error) {
@@ -354,6 +391,7 @@ func (g *Guard) resolveAllowedCalendars(ctx context.Context, account string, pol
 	primaryID := ""
 	list := make([]CalendarInfo, 0)
 	var personalCands []CalendarInfo
+	excludedPersonal := false
 	pageToken := ""
 	for page := 0; page < 10; page++ {
 		args := map[string]any{}
@@ -394,18 +432,32 @@ func (g *Guard) resolveAllowedCalendars(ctx context.Context, account string, pol
 			}
 			return cachedAllowedCals{}, err
 		}
-		arr, _ := raw["calendars"].([]any)
-		if arr == nil {
-			arr, _ = raw["items"].([]any)
+		arr, ok := raw["calendars"].([]any)
+		if !ok {
+			arr, ok = raw["items"].([]any)
+		}
+		if !ok {
+			return cachedAllowedCals{}, errors.New("malformed list_calendars response: missing calendars array")
 		}
 		for _, item := range arr {
 			m, ok := item.(map[string]any)
 			if !ok {
-				continue
+				return cachedAllowedCals{}, errors.New("malformed list_calendars response: calendar entry is not an object")
 			}
 			id := strField(m, "id", "calendarId")
 			summary := strField(m, "summary")
-			if id == "" || isExcludedCalendar(id, summary, pol.ExcludeCalendars) {
+			if id == "" || (len(pol.ExcludeCalendars) > 0 && summary == "") {
+				return cachedAllowedCals{}, errors.New("malformed list_calendars response: calendar missing id or summary")
+			}
+			lowID := strings.ToLower(id)
+			isPersonalLike := strings.Contains(lowID, "@") &&
+				!strings.Contains(lowID, "@group.") &&
+				!strings.Contains(lowID, "@import.") &&
+				!strings.Contains(lowID, "@resource.")
+			if isExcludedCalendar(id, summary, pol.ExcludeCalendars) {
+				if isPersonalLike {
+					excludedPersonal = true
+				}
 				continue
 			}
 			if isPrimary, _ := m["primary"].(bool); isPrimary || id == "primary" {
@@ -418,11 +470,7 @@ func (g *Guard) resolveAllowedCalendars(ctx context.Context, account string, pol
 			}
 			ids[id] = true
 			list = append(list, info)
-			lowID := strings.ToLower(id)
-			if strings.Contains(lowID, "@") &&
-				!strings.Contains(lowID, "@group.") &&
-				!strings.Contains(lowID, "@import.") &&
-				!strings.Contains(lowID, "@resource.") {
+			if isPersonalLike {
 				personalCands = append(personalCands, info)
 			}
 		}
@@ -434,12 +482,13 @@ func (g *Guard) resolveAllowedCalendars(ctx context.Context, account string, pol
 	}
 	// Google's calendarmcp /mcp/v1self list_calendars omits "primary": true.
 	// Resolve primaryID safely against the already-filtered allowed calendar list.
-	if primaryID == "" {
+	// Never alias primary to a remaining personal calendar if another personal calendar was excluded!
+	if primaryID == "" && !excludedPersonal && !isExcludedCalendar("primary", "primary", pol.ExcludeCalendars) {
 		switch len(personalCands) {
 		case 1:
 			primaryID = personalCands[0].ID
 		default:
-			if len(personalCands) > 1 {
+			if len(personalCands) > 1 && len(pol.ExcludeCalendars) == 0 {
 				if pRaw, perr := g.upstream.CallTool(ctx, account, "list_events", map[string]any{"calendarId": "primary", "pageSize": 1}); perr == nil {
 					pSummary := core.SanitizeText(strField(pRaw, "summary"))
 					for _, c := range personalCands {

@@ -97,8 +97,8 @@ See [docs/threat-model.md](docs/threat-model.md) for trust boundaries, threat-to
 
 Follow [Google's Workspace MCP setup guide](https://developers.google.com/workspace/guides/configure-mcp-servers):
 
-1. In [Google Cloud Console](https://console.cloud.google.com/), enable **Gmail API** (`gmail.googleapis.com`), **Gmail MCP** (`gmailmcp.googleapis.com`), and **Calendar MCP** (`calendarmcp.googleapis.com`).
-2. Under **Google Auth Platform -> Clients**, create an **OAuth 2.0 Desktop App** client, select **Use this client for an AI-powered agent**, and add your account(s) as test users if the consent screen is in Testing mode.
+1. In [Google Cloud Console](https://console.cloud.google.com/), enable **Gmail API** (`gmail.googleapis.com`), **Gmail MCP** (`gmailmcp.googleapis.com`), **Google Calendar API** (`calendar-json.googleapis.com`), and **Calendar MCP** (`calendarmcp.googleapis.com`).
+2. Under **Google Auth Platform -> Clients**, create an **OAuth 2.0 Desktop App** client, select **Use this client for an AI-powered agent**, and add your account(s) as test users if the consent screen is in Testing mode. (Use separate Google Cloud projects if you want independent Google Account revocation per service.)
 
 ### 2. Configure accounts
 
@@ -110,20 +110,15 @@ cp config.example.toml ~/.config/gws-guard/config.toml
 chmod 600 ~/.config/gws-guard/config.toml
 ```
 
-Export your OAuth client secrets in the environment (or pipe them once into the OS keychain via `gws-guard auth --client-secret-stdin`; never store secrets in the TOML file). By default (`token_store = "auto"`), OAuth tokens are saved in your OS keychain (macOS Keychain / Linux Secret Service) with automatic `0600` file fallback for headless servers and systemd daemons:
+By default (`token_store = "auto"`), OAuth tokens and client secrets are saved in your OS keychain (macOS Keychain / Linux Secret Service) with automatic `0600` file fallback for headless servers and systemd daemons. Pass `--client-secret-stdin` on first login to enter each OAuth client secret via a hidden terminal prompt (keeping secrets out of shell history and TOML files), or supply them via `client_secret_env` from your secret manager:
 
 ```sh
-export GWS_GUARD_PERSONAL_GMAIL_SECRET="your-gmail-client-secret"
-export GWS_GUARD_PERSONAL_CALENDAR_SECRET="your-calendar-client-secret"
-```
-
-### 3. Authorize and verify scopes
-
-```sh
-gws-guard auth --account personal --service gmail
-gws-guard auth --account personal --service calendar
+gws-guard auth --account personal --service gmail --client-secret-stdin
+gws-guard auth --account personal --service calendar --client-secret-stdin
 gws-guard doctor --json
 ```
+
+*(Pass `--offline` to `gws-guard doctor` for local-only metadata/scope checks without calling Google's `tokeninfo` endpoint.)*
 
 On a remote/SSH machine where the browser cannot reach `127.0.0.1`, copy the redirected `http://127.0.0.1:...` URL from your browser's address bar and paste it into the waiting terminal.
 
@@ -192,7 +187,7 @@ Docs: [Claude Desktop MCP setup](https://support.claude.com/en/articles/10949351
 
 #### Optional: Daemon + Unix socket (containers, CLI mode, or OS token isolation)
 
-Run `daemon` mode when you want to keep OAuth tokens unreadable to bash-enabled agents/containers ([deploy/gws-guard.service](deploy/gws-guard.service)) or share label/calendar caches and rate limits across CLI calls:
+Run `daemon` mode when you want to share label/calendar caches and rate limits across CLI calls, expose a read-only mounted socket directory to containers, or isolate OAuth tokens from host bash agents under a dedicated OS user ([deploy/gws-guard.service](deploy/gws-guard.service) — note that full OS-level isolation from host shell agents requires running the daemon under a separate Unix user such as `gws-guard`, not the agent's own login user):
 
 ```sh
 gws-guard daemon --socket /run/gws-guard/gws-guard.sock
@@ -273,6 +268,8 @@ gws-guard
 rm -f "$(command -v gws-guard)"
 rm -rf ~/.config/gws-guard ~/.local/state/gws-guard
 ```
+
+Also remove any `gws-guard` entries from your OS keychain (macOS Keychain Access / Linux Secret Service), revoke the OAuth grant at [myaccount.google.com/connections](https://myaccount.google.com/connections) (and any saved MCP approvals at [studio.workspace.google.com/settings](https://studio.workspace.google.com/settings)), and disable `gws-guard.service` if you installed the systemd unit.
 
 ## License
 

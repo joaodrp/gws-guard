@@ -2,7 +2,7 @@
 
 Annotated template: [config.example.toml](../config.example.toml). Copy it to `~/.config/gws-guard/config.toml` (`chmod 600`) for direct stdio mode, or `/etc/gws-guard/config.toml` for systemd daemon mode.
 
-Each `[accounts.<name>]` block defines independent policies, OAuth clients, and rate limits. Use separate OAuth clients for Gmail and Calendar so revoking one never affects the other.
+Each `[accounts.<name>]` block defines independent policies, OAuth clients, and rate limits. Use separate OAuth clients for Gmail and Calendar (and separate Google Cloud projects if you want independent revocation at `myaccount.google.com/connections`, since Google revokes grants per project). Unknown TOML keys are rejected so misspelled policies cannot fail open.
 
 ## Global
 

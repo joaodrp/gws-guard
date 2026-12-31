@@ -6,6 +6,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/joaodrp/gws-guard/internal/core"
 )
@@ -414,5 +415,114 @@ func TestGmailReadsPropagateDataProtectionPolicy(t *testing.T) {
 	}
 	if _, _, err := g.handleGetThread(ctx, nil, GetThreadIn{Account: "business", ThreadID: "t1"}); err == nil || !strings.Contains(err.Error(), want) {
 		t.Fatalf("handleGetThread(DLP): expected %q, got %v", want, err)
+	}
+}
+
+func TestStrictAllowedDomainsAndQuarantineHardening(t *testing.T) {
+	strictPol := testPolicy()
+	strictPol.AllowedDomains = []string{"acme.com", "google.com"}
+
+	// 1. Allowed domain passes.
+	if d := Classify(MessageInput{From: "Billing <billing@acme.com>", Subject: "Invoice"}, strictPol, ""); d.Quarantined {
+		t.Fatalf("expected acme.com allowed, got %+v", d)
+	}
+	// 2. Unrelated domain MUST be quarantined in strict allowlist mode!
+	if d := Classify(MessageInput{From: "bob@evil.example", Subject: "Hi"}, strictPol, ""); !d.Quarantined || d.Reason != "domain_not_allowed" {
+		t.Fatalf("expected evil.example blocked by strict allowed_domains, got %+v", d)
+	}
+	// 3. Built-in sensitive domain MUST STILL be blocked even if parent domain (google.com) is allowlisted!
+	if d := Classify(MessageInput{From: "no-reply@accounts.google.com", Subject: "Notice"}, strictPol, ""); !d.Quarantined || d.Reason != "blocked_domain" {
+		t.Fatalf("expected accounts.google.com still blocked even with google.com allowed, got %+v", d)
+	}
+	// 4. Subdomain of built-in sensitive domain blocked.
+	if d := Classify(MessageInput{From: "x@mail.accounts.google.com", Subject: "Notice"}, testPolicy(), ""); !d.Quarantined {
+		t.Fatalf("expected subdomain of accounts.google.com blocked, got %+v", d)
+	}
+	// 5. Malformed multi-address From fails closed.
+	if d := Classify(MessageInput{From: "b@accounts.google.com, a@acme.com", Subject: "Notice"}, strictPol, ""); !d.Quarantined {
+		t.Fatalf("expected malformed multi-address From quarantined, got %+v", d)
+	}
+	// 6. Missing From blocked under strict allowlist.
+	if d := Classify(MessageInput{From: "", Subject: "Hi"}, strictPol, ""); !d.Quarantined {
+		t.Fatalf("expected empty From blocked under strict allowlist, got %+v", d)
+	}
+
+	// 7. Expanded EN/PT OTP + NFD Unicode checks & false-positive avoidance.
+	mustQuarantine := []string{
+		"OTP: 482910",
+		"Código: 482910",
+		"Código de autenticação: 482910",
+		"Seu código é 482910",
+		"482910 is your 6-digit code",
+		"Your 6-digit code is 482910",
+		"Co\u0301digo de verificac\u0327a\u0303o: 991234", // NFD decomposed Portuguese
+	}
+	for _, s := range mustQuarantine {
+		if d := ClassifyText(s); !d.Quarantined {
+			t.Errorf("expected quarantine for %q", s)
+		}
+	}
+	mustAllow := []string{
+		"Your code looks good in the PR review.",
+		"Use code SPRING for a 10% discount on shipping.",
+	}
+	for _, s := range mustAllow {
+		if d := ClassifyText(s); d.Quarantined {
+			t.Errorf("unexpected false positive for %q: %+v", s, d)
+		}
+	}
+
+	// 8. Auth URLs in HTML text, past 32 links, short /otp/ path, and #token= fragment.
+	pad := strings.Repeat("https://example.com/item ", 35)
+	if d := Classify(MessageInput{From: "a@acme.com", PlainBody: pad + "https://app.example/otp/482910"}, testPolicy(), ""); !d.Quarantined {
+		t.Fatal("expected auth URL past 32 links and short /otp/ path to be quarantined")
+	}
+	if d := Classify(MessageInput{From: "a@acme.com", HTMLBody: `<p>https://app.example/reset-password#token=abc123</p>`}, testPolicy(), ""); !d.Quarantined {
+		t.Fatal("expected bare HTML auth URL with fragment to be quarantined")
+	}
+
+	// 9. Custom exclude_label & parenthesized in:drafts blocked in search queries.
+	if !IsBlockedSearchQuery("label:Secret-Vault", "Secret-Vault") {
+		t.Fatal("expected custom exclude_label search to be blocked")
+	}
+	if !IsBlockedSearchQuery("(in:drafts)") {
+		t.Fatal("expected parenthesized in:drafts to be blocked")
+	}
+}
+
+func TestDOCXSplitRunQuarantineAndUTF8Truncation(t *testing.T) {
+	// Build a minimal DOCX zip with "verification code" split across <w:r> runs.
+	var zbuf bytes.Buffer
+	zw := zip.NewWriter(&zbuf)
+	w, err := zw.Create("word/document.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w.Write([]byte(`<w:document><w:body><w:p><w:r><w:t>Your verifi</w:t></w:r><w:r><w:t>cation code is 482910</w:t></w:r></w:p></w:body></w:document>`))
+	_ = zw.Close()
+
+	_, qd, err := ProcessAttachment(context.Background(), "note.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", zbuf.Bytes(), false)
+	if err != nil || !qd.Quarantined {
+		t.Fatalf("expected split-run DOCX OTP to be quarantined, got qd=%+v err=%v", qd, err)
+	}
+
+	// UTF-8 rune-safe truncation must never split multi-byte runes.
+	s := strings.Repeat("ç", 10) // 20 bytes
+	trunc, ok := truncateUTF8(s, 5)
+	if !ok || !utf8.ValidString(trunc) || len(trunc) != 4 {
+		t.Fatalf("expected valid 4-byte UTF-8 truncation, got len=%d valid=%t %q", len(trunc), utf8.ValidString(trunc), trunc)
+	}
+}
+
+func TestGuardedQueryGroupingAndMalformedLabelRejection(t *testing.T) {
+	q, err := buildGuardedSearchQuery("foo OR bar", "Do Not Share")
+	if err != nil || q != `(foo OR bar) -label:"Do Not Share" -in:drafts` {
+		t.Fatalf("unexpected guarded query: %q err=%v", q, err)
+	}
+	if _, err := buildGuardedSearchQuery("(foo OR bar", "No-LLM"); err == nil {
+		t.Fatal("expected unbalanced parens rejected")
+	}
+	if _, err := parseLabels(map[string]any{"labels": []any{map[string]any{"id": "L1"}}}); err == nil {
+		t.Fatal("expected malformed label without name rejected")
 	}
 }

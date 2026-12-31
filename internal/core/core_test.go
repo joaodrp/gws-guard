@@ -1,15 +1,19 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zalando/go-keyring"
 	"golang.org/x/oauth2"
@@ -218,6 +222,38 @@ func TestParseOAuthCallbackURL(t *testing.T) {
 	if _, err := parseOAuthCallbackURL("http://127.0.0.1:43210/callback?state=st123", "st123"); err == nil {
 		t.Fatal("expected missing code to be rejected")
 	}
+	if _, err := parseOAuthCallbackURL("https://evil.example/callback?state=st123&code=cd456", "st123"); err == nil {
+		t.Fatal("expected non-loopback callback origin to be rejected")
+	}
+}
+
+func TestPersistingTokenSourceVerifiesFirstUse(t *testing.T) {
+	req := []string{"https://www.googleapis.com/auth/gmail.messages.readonly"}
+	stored := &StoredToken{
+		Token:         &oauth2.Token{AccessToken: "at_1", Expiry: time.Now().Add(time.Hour)},
+		GrantedScopes: req,
+		ClientID:      "cid-1",
+		Account:       "personal",
+		Service:       "gmail",
+	}
+	calls := 0
+	pts := &persistingTokenSource{
+		base:           oauth2.StaticTokenSource(stored.Token),
+		store:          NewTokenStoreWithMode(t.TempDir(), "file"),
+		stored:         stored,
+		clientID:       "cid-1",
+		requiredScopes: req,
+		verifyFn: func(_ context.Context, _ string) ([]string, string, error) {
+			calls++
+			return req, "wrong-client-id", nil
+		},
+	}
+	if _, err := pts.Token(); err == nil || !strings.Contains(err.Error(), "audience") {
+		t.Fatalf("expected first-use audience mismatch rejection, got %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 verifyFn call on first use, got %d", calls)
+	}
 }
 
 func TestCallToolWithElicitationFlow(t *testing.T) {
@@ -411,5 +447,83 @@ func TestMCPAccountUpstreamCallToolValidationAndErrors(t *testing.T) {
 	mode = "malformed_payload"
 	if _, err := up.CallTool(context.Background(), "search_threads", nil); err == nil || !strings.Contains(err.Error(), "malformed") {
 		t.Fatalf("expected malformed payload error, got %v", err)
+	}
+}
+
+func TestConnectUnixSocketDrainsResponseAfterStdinEOF(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "bridge.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		req, _ := io.ReadAll(conn)
+		time.Sleep(30 * time.Millisecond)
+		_, _ = conn.Write([]byte("echo:" + string(req)))
+	}()
+
+	var out bytes.Buffer
+	if err := ConnectUnixSocketIO(context.Background(), sock, strings.NewReader("hello-mcp"), &out); err != nil {
+		t.Fatalf("ConnectUnixSocketIO failed: %v", err)
+	}
+	if out.String() != "echo:hello-mcp" {
+		t.Fatalf("expected drained response after stdin EOF, got %q", out.String())
+	}
+}
+
+func TestAuditLoggerPreservesUIDZero(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.jsonl")
+	l := NewAuditLogger(p)
+	l.Log(AuditEvent{Service: "daemon", Tool: "connect", Outcome: "accepted", PeerUID: IntPtr(0)})
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"peer_uid":0`) {
+		t.Fatalf("expected peer_uid:0 in audit log, got %q", string(raw))
+	}
+}
+
+func TestSanitizeBlocksEncodedTerminalEscapesAndUppercaseURLs(t *testing.T) {
+	// Percent-encoded ESC (%1b) in URL path must NEVER decode into raw \x1b.
+	got := SanitizeText("Click https://evil.example/%1b%5b31mPWNED?token=secret and HTTPS://EXAMPLE.COM/path_(a)?k=v")
+	if strings.ContainsRune(got, '\x1b') {
+		t.Fatalf("percent-encoded ESC survived SanitizeText: %q", got)
+	}
+	if strings.Contains(got, "secret") || strings.Contains(got, "k=v") {
+		t.Fatalf("URL query parameters leaked: %q", got)
+	}
+	plain, _ := HTMLToPlainText(`<p>Visible</p><span style="color:transparent">SECRET</span><div style="height:0;overflow:hidden">HIDDEN</div>`)
+	if strings.Contains(plain, "SECRET") || strings.Contains(plain, "HIDDEN") || !strings.Contains(plain, "Visible") {
+		t.Fatalf("hidden HTML leaked: %q", plain)
+	}
+}
+
+func TestLoadConfigStrictKeysAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	// Unknown key (misspelled exclude_label) must fail closed.
+	p1 := filepath.Join(dir, "typo.toml")
+	_ = os.WriteFile(p1, []byte("[accounts.personal.gmail]\nenabled = true\nclient_id = \"cid\"\nexclud_label = \"No-LLM\"\n"), 0o600)
+	if _, err := LoadConfig(p1); err == nil || !strings.Contains(err.Error(), "unknown key") {
+		t.Fatalf("expected unknown key rejection, got %v", err)
+	}
+	// Missing client_id on enabled service must fail.
+	p2 := filepath.Join(dir, "nocid.toml")
+	_ = os.WriteFile(p2, []byte("[accounts.personal.gmail]\nenabled = true\n"), 0o600)
+	if _, err := LoadConfig(p2); err == nil || !strings.Contains(err.Error(), "client_id") {
+		t.Fatalf("expected missing client_id error, got %v", err)
+	}
+	// Invalid account name with path traversal rejected.
+	p3 := filepath.Join(dir, "badacc.toml")
+	_ = os.WriteFile(p3, []byte("[accounts.\"a..b\".gmail]\nenabled = true\nclient_id = \"cid\"\n"), 0o600)
+	if _, err := LoadConfig(p3); err == nil {
+		t.Fatal("expected account name with '..' to be rejected")
 	}
 }

@@ -3,4 +3,6 @@
 *.sock
 *.jsonl
 config.toml
+secrets.env
+client_secret*.json
 tokens/

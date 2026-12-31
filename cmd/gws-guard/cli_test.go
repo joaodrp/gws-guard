@@ -157,6 +157,7 @@ func TestDoctorReportsPdftotextStatus(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.toml")
 	cfgTOML := "data_dir = " + `"` + dir + `"` + "\n" +
+		"token_store = \"file\"\n" +
 		"[accounts.personal.gmail]\n" +
 		"enabled = true\n" +
 		"client_id = \"cid-1\"\n" +
@@ -164,9 +165,9 @@ func TestDoctorReportsPdftotextStatus(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// Run with empty PATH so pdftotext is guaranteed missing -> expect warn check in JSON.
+	// Run offline with empty PATH so pdftotext is guaranteed missing -> expect warn check in JSON.
 	t.Setenv("PATH", "")
-	stdout, _, _ := runCLI(t, "", "doctor", "--config", cfgPath, "--json")
+	stdout, _, _ := runCLI(t, "", "doctor", "--offline", "--config", cfgPath, "--json")
 	if !strings.Contains(stdout, `"service": "pdftotext"`) || !strings.Contains(stdout, `"status": "warn"`) {
 		t.Fatalf("expected doctor --json to include pdftotext warn check, got %q", stdout)
 	}
@@ -282,5 +283,27 @@ func TestStylerRespectsNonTTYAndNoColor(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(tbl.String()), "\n")
 	if len(lines) != 2 || !strings.Contains(lines[0], "\x1b[0m    personal/gmail") || !strings.Contains(lines[1], "\x1b[0m  deps/pdftotext") {
 		t.Fatalf("unexpected aligned ANSI table:\n%q", tbl.String())
+	}
+}
+
+func TestCLIGroupUnknownArgPreviewValidationAndStdinOverflow(t *testing.T) {
+	// Unknown subcommand on command group must fail (exit 2), not silently print help.
+	if _, _, err := runCLI(t, "", "gmail", "nonexistent"); err == nil {
+		t.Fatal("expected unknown subcommand on gmail group to fail")
+	}
+	// --preview must reject sensitive draft content just like live create.
+	if _, _, err := runCLI(t, "Your verification code is 482910\n", "gmail", "drafts", "create", "--subject", "Hi", "--body", "-", "--preview", "--json"); err == nil {
+		t.Fatal("expected --preview to reject sensitive OTP draft content")
+	}
+	// Oversized query stdin (>8 KiB) must be rejected instead of silently truncated.
+	big := strings.Repeat("a", 8*1024+10)
+	if _, _, err := runCLI(t, big, "gmail", "messages", "search", "--query-stdin"); err == nil {
+		t.Fatal("expected oversized --query-stdin to fail")
+	}
+	// GWS_GUARD_ACCOUNT env var must be reflected in --preview output.
+	t.Setenv("GWS_GUARD_ACCOUNT", "business")
+	out, _, err := runCLI(t, "Hello\n", "gmail", "drafts", "create", "--subject", "Hi", "--body", "-", "--preview", "--json")
+	if err != nil || !strings.Contains(out, `"account": "business"`) {
+		t.Fatalf("expected GWS_GUARD_ACCOUNT in preview JSON, got out=%q err=%v", out, err)
 	}
 }

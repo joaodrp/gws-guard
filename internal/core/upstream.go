@@ -37,9 +37,9 @@ func (jt *JailedTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 			_ = req.Body.Close()
 		}
 	}
-	if req.URL.Scheme != "https" {
+	if req.URL.Scheme != "https" || req.URL.User != nil || req.URL.Opaque != "" || req.URL.RawPath != "" || req.URL.Fragment != "" {
 		closeBody()
-		return nil, fmt.Errorf("jailed transport: non-HTTPS scheme %q refused", req.URL.Scheme)
+		return nil, fmt.Errorf("jailed transport: malformed or non-HTTPS URL %q refused", req.URL.Scheme)
 	}
 	if req.Method == http.MethodDelete {
 		closeBody()
@@ -69,6 +69,7 @@ func (jt *JailedTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	if jt.TokenSource != nil {
 		tok, err := jt.TokenSource.Token()
 		if err != nil {
+			closeBody()
 			return nil, fmt.Errorf("jailed transport: token: %w", err)
 		}
 		clone.Header.Set("Authorization", "Bearer "+tok.AccessToken)

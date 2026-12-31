@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -71,7 +72,10 @@ func DefaultConfigPath() string {
 	return filepath.Join(home, ".config", "gws-guard", "config.toml")
 }
 
+var accountNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+
 // LoadConfig reads, defaults, and validates a TOML configuration file.
+// Unknown keys are rejected so misspelled security policies never fail open.
 func LoadConfig(path string) (*Config, error) {
 	if path == "" {
 		path = DefaultConfigPath()
@@ -81,8 +85,16 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
 	var cfg Config
-	if err := toml.Unmarshal(raw, &cfg); err != nil {
+	md, err := toml.Decode(string(raw), &cfg)
+	if err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	if und := md.Undecoded(); len(und) > 0 {
+		keys := make([]string, 0, len(und))
+		for _, k := range und {
+			keys = append(keys, k.String())
+		}
+		return nil, fmt.Errorf("parse config %s: unknown key(s): %s", path, strings.Join(keys, ", "))
 	}
 	if err := cfg.applyDefaultsAndValidate(); err != nil {
 		return nil, err
@@ -122,14 +134,17 @@ func (c *Config) applyDefaultsAndValidate() error {
 		return errors.New("config must define at least one [accounts.<name>] entry")
 	}
 	for name, acc := range c.Accounts {
-		if name == "" || strings.ContainsAny(name, " /\\:") {
-			return fmt.Errorf("invalid account name %q", name)
+		if !accountNameRe.MatchString(name) || strings.Contains(name, "..") {
+			return fmt.Errorf("invalid account name %q (must match ^[A-Za-z0-9][A-Za-z0-9_.-]*$)", name)
 		}
 		if acc == nil {
 			return fmt.Errorf("account %q is empty", name)
 		}
 		if acc.Gmail != nil && acc.Gmail.Enabled {
 			g := acc.Gmail
+			if strings.TrimSpace(g.ClientID) == "" {
+				return fmt.Errorf("account %q gmail.client_id is required", name)
+			}
 			if g.Endpoint == "" {
 				g.Endpoint = DefaultGmailMCPEndpoint
 			}
@@ -151,6 +166,9 @@ func (c *Config) applyDefaultsAndValidate() error {
 		}
 		if acc.Calendar != nil && acc.Calendar.Enabled {
 			cal := acc.Calendar
+			if strings.TrimSpace(cal.ClientID) == "" {
+				return fmt.Errorf("account %q calendar.client_id is required", name)
+			}
 			if cal.Endpoint == "" {
 				cal.Endpoint = DefaultCalendarMCPEndpoint
 			}

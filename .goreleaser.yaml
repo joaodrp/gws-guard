@@ -6,6 +6,8 @@ builds:
   - main: ./cmd/gws-guard
     env:
       - CGO_ENABLED=0
+    flags:
+      - -trimpath
     goos:
       - linux
       - darwin
@@ -13,11 +15,19 @@ builds:
       - amd64
       - arm64
     ldflags:
-      - -s -w
+      - -s -w -X main.version={{.Version}}
 
 archives:
-  - format: tar.gz
+  - formats:
+      - tar.gz
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+      - THIRD_PARTY_NOTICES.md
+      - config.example.toml
+      - deploy/gws-guard.service
+      - skills/gws-guard/SKILL.md
 
 checksum:
   name_template: "checksums.txt"
