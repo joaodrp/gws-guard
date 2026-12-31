@@ -52,7 +52,7 @@ This document states what `gws-guard` protects against, what it assumes, and wha
 - **Novel or obfuscated OTP phrasing:** Deterministic regexes (EN + PT) catch standard 2FA, password-reset, magic-link, and security-alert formats, plus sender/domain lists and `No-LLM` labels, but cannot guarantee 100% recall on arbitrary phrasing in every language. Tagging sensitive senders with a Gmail filter -> `No-LLM` label provides a hard deterministic backstop.
 - **Prompt injection in visible plain text:** Sanitization removes hidden HTML and invisible Unicode smuggling, not visible natural-language instructions. The security model assumes the LLM *can* be prompt-injected by visible text, which is why blast radius is capped by read-only + draft-only scopes and pre-LLM quarantine.
 - **Host root compromise:** If an attacker has root on the host running `gws-guard daemon`, they can read the daemon's token store. `gws-guard` isolates unprivileged agent processes and containers, not host root.
-- **Malicious Google upstream:** `gws-guard` trusts Google's official `/mcp/v1self` servers to enforce OAuth scopes and return accurate message metadata.
+- **Malicious Google upstream:** `gws-guard` trusts [Google's official Workspace MCP servers](https://developers.google.com/workspace/guides/mcp-server-tools) (`/mcp/v1self` self-mode endpoint) to enforce OAuth scopes and return accurate message metadata.
 - **Draft spam:** An agent with `allow_drafts = true` can create plain-text drafts up to `draft_rate_per_minute` (default `6/min`). It cannot send them.
 
 ## Reporting security issues
