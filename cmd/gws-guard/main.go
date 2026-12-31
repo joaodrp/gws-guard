@@ -20,6 +20,7 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
+	"golang.org/x/term"
 )
 
 const (
@@ -255,11 +256,11 @@ func newAuthCmd(opts *globalOpts) *cobra.Command {
 
 			var clientSecret string
 			if clientSecretStdin {
-				b, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), 8*1024))
-				if err != nil {
-					return err
+				var rerr error
+				clientSecret, rerr = readClientSecret(cmd.InOrStdin(), cmd.ErrOrStderr())
+				if rerr != nil {
+					return rerr
 				}
-				clientSecret = strings.TrimSpace(string(b))
 				if err := store.SaveClientSecret(opts.account, service, clientSecret); err != nil {
 					return &cliError{Code: "AUTH_FAILED", ExitCode: exitAuth, Message: err.Error()}
 				}
@@ -521,4 +522,21 @@ func writeJSON(w interface{ Write([]byte) (int, error) }, v any) error {
 	}
 	_, err = fmt.Fprintln(w, string(b))
 	return err
+}
+
+func readClientSecret(in io.Reader, errW io.Writer) (string, error) {
+	if f, ok := in.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		_, _ = fmt.Fprint(errW, "OAuth client secret (hidden): ")
+		b, err := term.ReadPassword(int(f.Fd()))
+		_, _ = fmt.Fprintln(errW)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(string(b)), nil
+	}
+	b, err := io.ReadAll(io.LimitReader(in, 8*1024))
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(b)), nil
 }
