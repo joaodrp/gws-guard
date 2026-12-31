@@ -11,10 +11,13 @@ The Go binary (`cmd/gws-guard` + `internal/services/*`) is the source of truth f
 - Every OAuth scope from `RequiredScopes()` must appear in `docs/threat-model.md`, and forbidden write/delete MCP tools are asserted absent.
 - `docs/assets/social-preview.sha256` must match `docs/assets/social-preview.html`.
 
-## Updating visual assets
+## Updating docs and visual assets
 
+On any user-facing change (CLI commands/flags, MCP tools, OAuth scopes, policies, config, or defaults), scan and update all affected files in the same pass:
+
+- `README.md`, `skills/gws-guard/SKILL.md`, `docs/threat-model.md`, and `config.example.toml`.
+- `docs/assets/social-preview.html` (if any showcased command, scope, or headline changes), then run `./scripts/render-assets` to regenerate `docs/assets/social-preview.png` and `docs/assets/social-preview.sha256`.
 - Logos (`docs/assets/logo-dark.svg`, `docs/assets/logo-light.svg`) are intentionally service-agnostic and should rarely need changes.
-- After editing `docs/assets/social-preview.html`, run `./scripts/render-assets` to regenerate `docs/assets/social-preview.png` and `docs/assets/social-preview.sha256`.
 - When `social-preview.png` changes, upload it in GitHub Repo Settings -> Social preview and verify sync with `./scripts/check-social-preview`.
 
 ## Verification
