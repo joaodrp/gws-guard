@@ -242,3 +242,40 @@ func TestReadPromptLineCancelsOnContext(t *testing.T) {
 		t.Fatal("readPromptLine did not unblock on context cancellation")
 	}
 }
+
+func TestStylerRespectsNonTTYAndNoColor(t *testing.T) {
+	// Non-TTY buffers must never emit ANSI escape sequences.
+	var buf bytes.Buffer
+	st := newStyler(&buf)
+	if st.enabled {
+		t.Fatal("expected styler disabled for non-TTY buffer")
+	}
+	if got := st.boldRed("Error:"); got != "Error:" || strings.Contains(got, "\x1b[") {
+		t.Fatalf("unexpected ANSI in non-TTY output: %q", got)
+	}
+
+	// Enabled styler emits ANSI and renders inline **bold** markdown.
+	on := styler{enabled: true}
+	if got := on.badge("OK"); !strings.Contains(got, "\x1b[1;32mOK\x1b[0m") {
+		t.Fatalf("expected green OK badge, got %q", got)
+	}
+	if got := on.formatPromptMarkdown(`read **"Order #1"** now`); !strings.Contains(got, "\x1b[1m\"Order #1\"\x1b[0m") || strings.Contains(got, "**") {
+		t.Fatalf("expected markdown bold rendered as ANSI, got %q", got)
+	}
+
+	// NO_COLOR disables color even before TTY checks.
+	t.Setenv("NO_COLOR", "1")
+	if shouldColor(os.Stdout) {
+		t.Fatal("expected NO_COLOR=1 to disable color")
+	}
+
+	// ANSI-aware column alignment pads by visible rune width, not raw ANSI byte length.
+	var tbl bytes.Buffer
+	plain := [][]string{{"OK", "personal/gmail"}, {"WARN", "deps/pdftotext"}}
+	styled := [][]string{{on.badge("OK"), "personal/gmail"}, {on.badge("WARN"), "deps/pdftotext"}}
+	renderAlignedTable(&tbl, plain, styled)
+	lines := strings.Split(strings.TrimSpace(tbl.String()), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[0], "\x1b[0m    personal/gmail") || !strings.Contains(lines[1], "\x1b[0m  deps/pdftotext") {
+		t.Fatalf("unexpected aligned ANSI table:\n%q", tbl.String())
+	}
+}
