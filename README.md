@@ -9,12 +9,12 @@
 [![Go](https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white)](go.mod)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Give AI agents Google Workspace access without exposing 2FA codes, password resets, or send/delete permissions. Built on [Google's official Workspace MCP servers](https://developers.google.com/workspace/guides/configure-mcp-servers).
+A security proxy in front of [Google's official Workspace MCP servers](https://developers.google.com/workspace/guides/configure-mcp-servers): give AI agents Workspace access without exposing 2FA codes, password resets, or send/delete permissions.
 
 </div>
 
 > [!IMPORTANT]
-> Independent open-source project, not affiliated with Google.
+> **Not a replacement for Google's official Workspace MCP servers or CLI (`gwscli`).** `gws-guard` complements them by sitting *in front* of Google's MCP endpoints to add what Google leaves to the client: deterministic 2FA/reset quarantine, prompt-injection sanitization, per-account domain/calendar filters, and hard read/draft-only scope jails. Independent open-source project, not affiliated with Google.
 
 ## Why this exists
 
