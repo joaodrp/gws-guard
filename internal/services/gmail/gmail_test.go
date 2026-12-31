@@ -306,3 +306,58 @@ func TestFailClosedMalformedPolicyMetadataAndBinaryAttachment(t *testing.T) {
 		t.Fatal("expected binary payload disguised as .txt to be rejected")
 	}
 }
+
+type rotatingAttUpstream struct {
+	calls        int
+	lastFetched  string
+	payloadBytes []byte
+}
+
+func (r *rotatingAttUpstream) CallTool(_ context.Context, _, tool string, _ map[string]any) (map[string]any, error) {
+	switch tool {
+	case "list_labels":
+		return map[string]any{"labels": []any{map[string]any{"id": "INBOX", "name": "INBOX"}}}, nil
+	case "get_message":
+		r.calls++
+		// Mimic Gmail's real 404-char ephemeral attachmentId that rotates on every get_message call.
+		ephemeral := strings.Repeat("A", 400) + string(rune('0'+r.calls))
+		return map[string]any{
+			"id": "m_rot", "threadId": "t_rot", "from": "billing@acme.com",
+			"subject": "Invoice", "plaintextBody": "Attached.", "labelIds": []any{"INBOX"},
+			"attachments": []any{
+				map[string]any{"attachmentId": ephemeral, "filename": "invoice.txt", "mimeType": "text/plain"},
+			},
+		}, nil
+	}
+	return map[string]any{}, nil
+}
+
+func (r *rotatingAttUpstream) FetchAttachment(_ context.Context, _, _, attID string, _ int64) ([]byte, error) {
+	r.lastFetched = attID
+	return r.payloadBytes, nil
+}
+
+func TestEphemeralRotatingAttachmentID(t *testing.T) {
+	cfg := &core.Config{Accounts: map[string]*core.AccountConfig{"personal": {Gmail: testPolicy()}}}
+	up := &rotatingAttUpstream{payloadBytes: []byte("Invoice total 42.00 EUR")}
+	g := NewGuard(cfg, up, up, nil, core.NewRateLimiter())
+	ctx := context.Background()
+
+	_, msg, err := g.handleGetMessage(ctx, nil, GetMessageIn{Account: "personal", MessageID: "m_rot"})
+	if err != nil || len(msg.Attachments) != 1 {
+		t.Fatalf("get_message failed: %+v err=%v", msg, err)
+	}
+	if len(msg.Attachments[0].AttachmentID) > 32 {
+		t.Fatalf("expected compact stable attachment handle, got %d-char ID", len(msg.Attachments[0].AttachmentID))
+	}
+	_, att, err := g.handleGetAttachment(ctx, nil, GetAttachmentIn{
+		Account: "personal", MessageID: "m_rot", AttachmentID: msg.Attachments[0].AttachmentID,
+	})
+	if err != nil || !strings.Contains(att.Text, "42.00 EUR") {
+		t.Fatalf("get_attachment with rotated upstream ID failed: att=%+v err=%v", att, err)
+	}
+	expectedFresh := strings.Repeat("A", 400) + "2"
+	if up.lastFetched != expectedFresh {
+		t.Fatalf("expected FetchAttachment to use fresh upstream ID from second get_message, got len=%d", len(up.lastFetched))
+	}
+}

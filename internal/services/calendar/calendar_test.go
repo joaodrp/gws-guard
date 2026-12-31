@@ -18,14 +18,16 @@ func (m *mockCalUpstream) CallTool(_ context.Context, _, tool string, args map[s
 	m.lastArgs = args
 	switch tool {
 	case "list_calendars":
+		// Matches real Google calendarmcp /mcp/v1self schema: no "primary": true boolean returned.
 		return map[string]any{
 			"calendars": []any{
-				map[string]any{"id": "user@example.com", "summary": "Work", "primary": true},
-				map[string]any{"id": "opaque_priv_id_123", "summary": "Private"},
+				map[string]any{"id": "user@example.com", "summary": "Work", "timeZone": "Europe/Lisbon"},
+				map[string]any{"id": "opaque_priv_id_123@group.calendar.google.com", "summary": "Private"},
 			},
 		}, nil
 	case "list_events":
 		return map[string]any{
+			"summary": "Work",
 			"events": []any{
 				map[string]any{
 					"id":          "ev1",
@@ -65,7 +67,7 @@ func TestCalendarGuardSecurityAndOfficialSchema(t *testing.T) {
 	}
 
 	// H5: Passing the opaque ID of a calendar excluded by name MUST be refused!
-	if _, _, err := g.handleListEvents(ctx, nil, ListEventsIn{Account: "personal", CalendarID: "opaque_priv_id_123"}); err == nil {
+	if _, _, err := g.handleListEvents(ctx, nil, ListEventsIn{Account: "personal", CalendarID: "opaque_priv_id_123@group.calendar.google.com"}); err == nil {
 		t.Fatal("H5: expected excluded calendar opaque ID to be refused")
 	}
 
