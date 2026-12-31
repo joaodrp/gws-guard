@@ -34,7 +34,8 @@ gws-guard calendar events get <event-id> --account personal --json
 - `--account` is optional when only one account is configured (or `GWS_GUARD_ACCOUNT` is set).
 - Use `--query-stdin` on `messages search` and `--body -` on `drafts create` so sensitive text stays out of shell arguments and history.
 - Use `--preview` (`-n`) on `drafts create` to inspect the sanitized draft payload before writing.
-- Exit codes: `0` success, `1` runtime/daemon error (`retryable` in JSON), `2` usage/flag error, `3` auth, scope, or Workspace MCP approval required (`APPROVAL_REQUIRED` — stop and ask the user to run the command in `error.run`), `4` not found or quarantined, `130`/`143` interrupted.
+- CLI commands require a running `gws-guard daemon` (discovered via `GWS_GUARD_SOCKET` or `socket_path` in `config.toml`).
+- Exit codes: `0` success, `1` runtime/daemon error (`retryable: true` in JSON for transient daemon unavailability), `2` usage/flag error, `3` auth, scope, or Workspace MCP approval required (`APPROVAL_REQUIRED` — stop and ask the user to run the command in `error.run`), `4` not found or quarantined, `130`/`143` interrupted.
 
 ## Security Rules
 

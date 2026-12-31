@@ -1,11 +1,11 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.joaodrp/gws-guard",
-  "description": "Hardened, extensible Go MCP security proxy for Google Workspace (Gmail & Calendar) with deterministic 2FA/password-reset quarantine, server-enforced read/draft scopes, and Unix-socket daemon isolation.",
+  "description": "Hardened Go MCP proxy for Google Workspace with 2FA quarantine and read/draft jail.",
+  "websiteUrl": "https://github.com/joaodrp/gws-guard",
   "repository": {
     "url": "https://github.com/joaodrp/gws-guard",
     "source": "github"
   },
-  "version": "0.1.0",
-  "license": "MIT"
+  "version": "0.1.0"
 }

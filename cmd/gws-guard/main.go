@@ -28,8 +28,9 @@ import (
 	"golang.org/x/term"
 )
 
+var version = "0.1.0"
+
 const (
-	version = "0.1.0"
 	docsURL = "https://github.com/joaodrp/gws-guard#readme"
 
 	exitOK       = 0

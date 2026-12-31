@@ -1,7 +1,7 @@
 # Copy to ~/.config/gws-guard/config.toml (mode 0600) for stdio mode,
 # or /etc/gws-guard/config.toml (owned by gws-guard:gws-guard 0600) for systemd daemon mode.
 # For systemd mode (ProtectHome=yes), use /var/lib/gws-guard and /run/gws-guard/gws-guard.sock.
-# Use SEPARATE OAuth clients for Gmail and Calendar so revoking one never affects the other.
+# Use separate OAuth clients for Gmail and Calendar (and separate Google Cloud projects for independent revocation).
 
 data_dir = "~/.local/state/gws-guard"
 audit_log_path = "~/.local/state/gws-guard/audit.jsonl"

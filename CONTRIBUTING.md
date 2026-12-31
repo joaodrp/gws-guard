@@ -29,7 +29,7 @@ go vet ./...
 3. Wire its policy struct into [internal/core/config.go](internal/core/config.go) and [config.example.toml](config.example.toml), and register the guard in [cmd/gws-guard/main.go](cmd/gws-guard/main.go).
 4. Add unit tests covering scope allowlists, fail-closed parsing, and quarantine/sanitization rules, and update `README.md`, `skills/gws-guard/SKILL.md`, and `docs/threat-model.md`.
 
-New services inherit the OAuth scope jail, sanitizer, rate limiter, metadata-only audit log, and optional Unix-socket daemon automatically.
+New services plug into `core`'s OAuth scope jail and optional Unix-socket daemon automatically, and must explicitly invoke `core.SanitizeText`, `core.RateLimiter`, and `core.AuditLogger` in their tool handlers.
 
 ## Visual assets
 
