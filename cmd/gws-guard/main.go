@@ -94,9 +94,22 @@ func main() {
 	if err == nil {
 		return
 	}
+	asJSON := opts.jsonOut || hasJSONFlag(os.Args[1:])
 	ce := classifyError(err)
-	writeCLIError(root.ErrOrStderr(), ce, opts.jsonOut)
+	writeCLIError(root.ErrOrStderr(), ce, asJSON)
 	os.Exit(ce.ExitCode)
+}
+
+func hasJSONFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "--json" || a == "--json=true" {
+			return true
+		}
+	}
+	return false
 }
 
 func newRootCmd(opts *globalOpts) *cobra.Command {
@@ -115,8 +128,8 @@ func newRootCmd(opts *globalOpts) *cobra.Command {
 
 	pf := root.PersistentFlags()
 	pf.StringVar(&opts.configPath, "config", os.Getenv("GWS_GUARD_CONFIG"), "Path to config.toml (env: GWS_GUARD_CONFIG)")
-	pf.StringVar(&opts.socketPath, "socket", "", "Daemon Unix domain socket path (env: GWS_GUARD_SOCKET)")
-	pf.StringVar(&opts.account, "account", "", "Account name (env: GWS_GUARD_ACCOUNT; auto-selected if only one)")
+	pf.StringVar(&opts.socketPath, "socket", os.Getenv("GWS_GUARD_SOCKET"), "Daemon Unix domain socket path (env: GWS_GUARD_SOCKET)")
+	pf.StringVar(&opts.account, "account", os.Getenv("GWS_GUARD_ACCOUNT"), "Account name (env: GWS_GUARD_ACCOUNT; auto-selected if only one)")
 	pf.BoolVar(&opts.jsonOut, "json", false, "Emit machine-readable JSON on stdout (and JSON errors on stderr)")
 	pf.DurationVar(&opts.timeout, "timeout", 30*time.Second, "Timeout for daemon/upstream requests")
 
@@ -197,7 +210,7 @@ func newConnectCmd(opts *globalOpts) *cobra.Command {
 		Use:   "connect",
 		Short: "Bridge MCP stdio to a running gws-guard UDS daemon",
 		Example: "  gws-guard connect\n" +
-			"  gws-guard connect --socket ~/.local/state/gws-guard/gws-guard.sock",
+			"  gws-guard connect --socket ~/.local/state/gws-guard/run/gws-guard.sock",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			target, err := resolveSocket(opts.socketPath, opts.configPath)
@@ -883,9 +896,24 @@ func readClientSecret(in io.Reader, errW io.Writer) (string, error) {
 		}
 		return strings.TrimSpace(string(b)), nil
 	}
-	b, err := io.ReadAll(io.LimitReader(in, 8*1024))
+	b, err := readBoundedStdin(in, 8*1024, "client secret")
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(string(b)), nil
+}
+
+func readBoundedStdin(r io.Reader, maxBytes int64, label string) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > maxBytes {
+		return nil, &cliError{
+			Code:     "INVALID_USAGE",
+			ExitCode: exitUsage,
+			Message:  fmt.Sprintf("%s exceeds maximum size (%d bytes)", label, maxBytes),
+		}
+	}
+	return b, nil
 }

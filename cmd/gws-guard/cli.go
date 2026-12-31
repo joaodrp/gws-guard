@@ -99,11 +99,15 @@ func resolveAccount(ctx context.Context, opts *globalOpts, sock, listTool string
 	if err := json.Unmarshal(raw, &resp); err == nil && len(resp.Accounts) == 1 {
 		return resp.Accounts[0].Account, nil
 	}
+	runHint := "gws-guard gmail accounts list"
+	if strings.HasPrefix(listTool, "calendar_") {
+		runHint = "gws-guard calendar accounts list"
+	}
 	return "", &cliError{
 		Code:     "INVALID_USAGE",
 		ExitCode: exitUsage,
 		Message:  "multiple or zero accounts configured; specify --account",
-		Run:      "gws-guard gmail accounts list",
+		Run:      runHint,
 	}
 }
 
@@ -114,17 +118,8 @@ func withTimeout(ctx context.Context, opts *globalOpts) (context.Context, contex
 	return ctx, func() {}
 }
 
-func isStdoutTTY(w io.Writer) bool {
-	f, ok := w.(*os.File)
-	if !ok {
-		return false
-	}
-	info, err := f.Stat()
-	return err == nil && (info.Mode()&os.ModeCharDevice) != 0
-}
-
 func emitEmpty(w io.Writer, msg string) {
-	if isStdoutTTY(w) {
+	if isWriterTTY(w) {
 		_, _ = fmt.Fprintln(w, msg)
 	}
 }
@@ -142,6 +137,7 @@ func newGmailCmd(opts *globalOpts) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "gmail",
 		Short: "Read Gmail, inspect safe attachments, and create drafts",
+		Args:  cobra.NoArgs,
 		RunE:  func(c *cobra.Command, _ []string) error { return c.Help() },
 	}
 	cmd.AddCommand(
@@ -159,6 +155,7 @@ func newGmailAccountsCmd(opts *globalOpts) *cobra.Command {
 	accounts := &cobra.Command{
 		Use:   "accounts",
 		Short: "Manage Gmail accounts",
+		Args:  cobra.NoArgs,
 		RunE:  func(c *cobra.Command, _ []string) error { return c.Help() },
 	}
 	accounts.AddCommand(&cobra.Command{
@@ -210,6 +207,7 @@ func newGmailLabelsCmd(opts *globalOpts) *cobra.Command {
 	labels := &cobra.Command{
 		Use:   "labels",
 		Short: "Inspect Gmail labels",
+		Args:  cobra.NoArgs,
 		RunE:  func(c *cobra.Command, _ []string) error { return c.Help() },
 	}
 	labels.AddCommand(&cobra.Command{
@@ -265,6 +263,7 @@ func newGmailMessagesCmd(opts *globalOpts) *cobra.Command {
 		Use:     "messages",
 		Aliases: []string{"msg"},
 		Short:   "Search and read Gmail messages",
+		Args:    cobra.NoArgs,
 		RunE:    func(c *cobra.Command, _ []string) error { return c.Help() },
 	}
 
@@ -281,7 +280,7 @@ func newGmailMessagesCmd(opts *globalOpts) *cobra.Command {
 			var q string
 			switch {
 			case queryStdin || (len(args) == 1 && args[0] == "-"):
-				b, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), 8*1024))
+				b, err := readBoundedStdin(cmd.InOrStdin(), 8*1024, "search query")
 				if err != nil {
 					return err
 				}
@@ -417,6 +416,7 @@ func newGmailThreadsCmd(opts *globalOpts) *cobra.Command {
 	threads := &cobra.Command{
 		Use:   "threads",
 		Short: "Read Gmail threads",
+		Args:  cobra.NoArgs,
 		RunE:  func(c *cobra.Command, _ []string) error { return c.Help() },
 	}
 	threads.AddCommand(&cobra.Command{
@@ -467,6 +467,7 @@ func newGmailAttachmentsCmd(opts *globalOpts) *cobra.Command {
 	atts := &cobra.Command{
 		Use:   "attachments",
 		Short: "Extract safe Gmail attachments",
+		Args:  cobra.NoArgs,
 		RunE:  func(c *cobra.Command, _ []string) error { return c.Help() },
 	}
 	var attID string
@@ -528,6 +529,7 @@ func newGmailDraftsCmd(opts *globalOpts) *cobra.Command {
 	drafts := &cobra.Command{
 		Use:   "drafts",
 		Short: "Create plain-text Gmail drafts (never sends)",
+		Args:  cobra.NoArgs,
 		RunE:  func(c *cobra.Command, _ []string) error { return c.Help() },
 	}
 	var subject, body, replyTo string
@@ -542,7 +544,7 @@ func newGmailDraftsCmd(opts *globalOpts) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			actualBody := body
 			if actualBody == "-" {
-				b, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), 256*1024))
+				b, err := readBoundedStdin(cmd.InOrStdin(), 256*1024, "draft body")
 				if err != nil {
 					return err
 				}
@@ -557,21 +559,26 @@ func newGmailDraftsCmd(opts *globalOpts) *cobra.Command {
 				}
 			}
 			if preview {
+				cleanSubj, cleanBody, verr := gmail.ValidateDraftContent(subject, actualBody)
+				if verr != nil {
+					return verr
+				}
 				payload := map[string]any{
-					"preview":  true,
-					"account":  opts.account,
-					"subject":  strings.TrimSpace(core.StripInvisibleUnicode(subject)),
-					"body":     strings.TrimSpace(core.StripInvisibleUnicode(actualBody)),
-					"reply_to": replyTo,
+					"preview":             true,
+					"account":             opts.account,
+					"subject":             cleanSubj,
+					"body":                cleanBody,
+					"reply_to_message_id": replyTo,
 				}
 				if opts.jsonOut {
 					return writeJSON(cmd.OutOrStdout(), payload)
 				}
-				fmt.Fprintf(cmd.OutOrStdout(), "PREVIEW draft (no mutation)\nSubject: %s\n", payload["subject"])
+				st := newStyler(cmd.OutOrStdout())
+				fmt.Fprintf(cmd.OutOrStdout(), "%s\n%s %s\n", st.boldYellow("PREVIEW draft (no mutation)"), st.dim("Subject:"), st.bold(cleanSubj))
 				if replyTo != "" {
-					fmt.Fprintf(cmd.OutOrStdout(), "Reply-To: %s\n", replyTo)
+					fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n", st.dim("Reply-To:"), replyTo)
 				}
-				fmt.Fprintf(cmd.OutOrStdout(), "\n%s\n", payload["body"])
+				fmt.Fprintf(cmd.OutOrStdout(), "\n%s\n", cleanBody)
 				return nil
 			}
 			sock, err := resolveSocket(opts.socketPath, opts.configPath)
@@ -623,6 +630,7 @@ func newCalendarCmd(opts *globalOpts) *cobra.Command {
 		Use:     "calendar",
 		Aliases: []string{"cal"},
 		Short:   "Query Google Calendar (read-only)",
+		Args:    cobra.NoArgs,
 		RunE:    func(c *cobra.Command, _ []string) error { return c.Help() },
 	}
 	cmd.AddCommand(
@@ -637,6 +645,7 @@ func newCalendarAccountsCmd(opts *globalOpts) *cobra.Command {
 	accounts := &cobra.Command{
 		Use:   "accounts",
 		Short: "Manage Calendar accounts",
+		Args:  cobra.NoArgs,
 		RunE:  func(c *cobra.Command, _ []string) error { return c.Help() },
 	}
 	accounts.AddCommand(&cobra.Command{
@@ -687,6 +696,7 @@ func newCalendarCalendarsCmd(opts *globalOpts) *cobra.Command {
 	cals := &cobra.Command{
 		Use:   "calendars",
 		Short: "Inspect accessible Google Calendars",
+		Args:  cobra.NoArgs,
 		RunE:  func(c *cobra.Command, _ []string) error { return c.Help() },
 	}
 	cals.AddCommand(&cobra.Command{
@@ -741,6 +751,7 @@ func newCalendarEventsCmd(opts *globalOpts) *cobra.Command {
 	events := &cobra.Command{
 		Use:   "events",
 		Short: "List and read calendar events",
+		Args:  cobra.NoArgs,
 		RunE:  func(c *cobra.Command, _ []string) error { return c.Help() },
 	}
 

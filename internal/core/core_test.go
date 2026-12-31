@@ -505,3 +505,25 @@ func TestSanitizeBlocksEncodedTerminalEscapesAndUppercaseURLs(t *testing.T) {
 		t.Fatalf("hidden HTML leaked: %q", plain)
 	}
 }
+
+func TestLoadConfigStrictKeysAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	// Unknown key (misspelled exclude_label) must fail closed.
+	p1 := filepath.Join(dir, "typo.toml")
+	_ = os.WriteFile(p1, []byte("[accounts.personal.gmail]\nenabled = true\nclient_id = \"cid\"\nexclud_label = \"No-LLM\"\n"), 0o600)
+	if _, err := LoadConfig(p1); err == nil || !strings.Contains(err.Error(), "unknown key") {
+		t.Fatalf("expected unknown key rejection, got %v", err)
+	}
+	// Missing client_id on enabled service must fail.
+	p2 := filepath.Join(dir, "nocid.toml")
+	_ = os.WriteFile(p2, []byte("[accounts.personal.gmail]\nenabled = true\n"), 0o600)
+	if _, err := LoadConfig(p2); err == nil || !strings.Contains(err.Error(), "client_id") {
+		t.Fatalf("expected missing client_id error, got %v", err)
+	}
+	// Invalid account name with path traversal rejected.
+	p3 := filepath.Join(dir, "badacc.toml")
+	_ = os.WriteFile(p3, []byte("[accounts.\"a..b\".gmail]\nenabled = true\nclient_id = \"cid\"\n"), 0o600)
+	if _, err := LoadConfig(p3); err == nil {
+		t.Fatal("expected account name with '..' to be rejected")
+	}
+}

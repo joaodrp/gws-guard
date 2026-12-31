@@ -285,3 +285,25 @@ func TestStylerRespectsNonTTYAndNoColor(t *testing.T) {
 		t.Fatalf("unexpected aligned ANSI table:\n%q", tbl.String())
 	}
 }
+
+func TestCLIGroupUnknownArgPreviewValidationAndStdinOverflow(t *testing.T) {
+	// Unknown subcommand on command group must fail (exit 2), not silently print help.
+	if _, _, err := runCLI(t, "", "gmail", "nonexistent"); err == nil {
+		t.Fatal("expected unknown subcommand on gmail group to fail")
+	}
+	// --preview must reject sensitive draft content just like live create.
+	if _, _, err := runCLI(t, "Your verification code is 482910\n", "gmail", "drafts", "create", "--subject", "Hi", "--body", "-", "--preview", "--json"); err == nil {
+		t.Fatal("expected --preview to reject sensitive OTP draft content")
+	}
+	// Oversized query stdin (>8 KiB) must be rejected instead of silently truncated.
+	big := strings.Repeat("a", 8*1024+10)
+	if _, _, err := runCLI(t, big, "gmail", "messages", "search", "--query-stdin"); err == nil {
+		t.Fatal("expected oversized --query-stdin to fail")
+	}
+	// GWS_GUARD_ACCOUNT env var must be reflected in --preview output.
+	t.Setenv("GWS_GUARD_ACCOUNT", "business")
+	out, _, err := runCLI(t, "Hello\n", "gmail", "drafts", "create", "--subject", "Hi", "--body", "-", "--preview", "--json")
+	if err != nil || !strings.Contains(out, `"account": "business"`) {
+		t.Fatalf("expected GWS_GUARD_ACCOUNT in preview JSON, got out=%q err=%v", out, err)
+	}
+}

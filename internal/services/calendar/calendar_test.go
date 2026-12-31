@@ -205,3 +205,55 @@ func TestCalendarGuardPrimaryFallbackOnlyWhenNoExclusions(t *testing.T) {
 		}
 	}
 }
+
+type excludedPrimaryMock struct{}
+
+func (excludedPrimaryMock) CallTool(_ context.Context, _, tool string, _ map[string]any) (map[string]any, error) {
+	if tool == "list_calendars" {
+		return map[string]any{
+			"calendars": []any{
+				map[string]any{"id": "owner@example.com", "summary": "Personal"},
+				map[string]any{"id": "colleague@example.com", "summary": "Colleague"},
+			},
+		}, nil
+	}
+	if tool == "suggest_time" {
+		return map[string]any{
+			"timeSlots":        []any{map[string]any{"start": "2026-12-31T10:00:00Z", "note": "ok"}},
+			"omittedAttendees": []any{"busy@example.com"},
+		}, nil
+	}
+	return map[string]any{}, nil
+}
+
+func TestCalendarExcludedPrimaryNeverAliasesColleagueAndSuggestTimeSurfacesOmitted(t *testing.T) {
+	cfg := &core.Config{
+		Accounts: map[string]*core.AccountConfig{
+			"work": {Calendar: &core.CalendarPolicy{Enabled: true, AllowWrites: true, ExcludeCalendars: []string{"Personal"}, MaxEvents: 25}},
+		},
+	}
+	g := NewGuard(cfg, excludedPrimaryMock{}, nil, core.NewRateLimiter())
+	ctx := context.Background()
+
+	// Effective AllowWrites must be false even if config sets AllowWrites=true.
+	_, accs, err := g.handleListAccounts(ctx, nil, nil)
+	if err != nil || len(accs.Accounts) != 1 || accs.Accounts[0].AllowWrites {
+		t.Fatalf("expected effective AllowWrites=false, got %+v err=%v", accs, err)
+	}
+	// Primary was excluded ("Personal"): requesting "primary" MUST NOT alias to colleague@example.com!
+	if _, _, err := g.handleListEvents(ctx, nil, ListEventsIn{Account: "work", CalendarID: "primary"}); err == nil {
+		t.Fatal("expected primary request to fail closed when owner personal calendar was excluded")
+	}
+
+	// suggest_time preserves omittedAttendees when no exclusions exist.
+	openCfg := &core.Config{
+		Accounts: map[string]*core.AccountConfig{
+			"work": {Calendar: &core.CalendarPolicy{Enabled: true, MaxEvents: 25}},
+		},
+	}
+	g2 := NewGuard(openCfg, excludedPrimaryMock{}, nil, core.NewRateLimiter())
+	_, st, err := g2.handleSuggestTime(ctx, nil, SuggestTimeIn{Account: "work", AttendeeEmails: []string{"busy@example.com"}, DurationMinutes: 30})
+	if err != nil || len(st.OmittedAttendees) != 1 || st.OmittedAttendees[0] != "busy@example.com" {
+		t.Fatalf("expected omittedAttendees surfaced, got %+v err=%v", st, err)
+	}
+}

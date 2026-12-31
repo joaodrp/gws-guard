@@ -513,3 +513,16 @@ func TestDOCXSplitRunQuarantineAndUTF8Truncation(t *testing.T) {
 		t.Fatalf("expected valid 4-byte UTF-8 truncation, got len=%d valid=%t %q", len(trunc), utf8.ValidString(trunc), trunc)
 	}
 }
+
+func TestGuardedQueryGroupingAndMalformedLabelRejection(t *testing.T) {
+	q, err := buildGuardedSearchQuery("foo OR bar", "Do Not Share")
+	if err != nil || q != `(foo OR bar) -label:"Do Not Share" -in:drafts` {
+		t.Fatalf("unexpected guarded query: %q err=%v", q, err)
+	}
+	if _, err := buildGuardedSearchQuery("(foo OR bar", "No-LLM"); err == nil {
+		t.Fatal("expected unbalanced parens rejected")
+	}
+	if _, err := parseLabels(map[string]any{"labels": []any{map[string]any{"id": "L1"}}}); err == nil {
+		t.Fatal("expected malformed label without name rejected")
+	}
+}

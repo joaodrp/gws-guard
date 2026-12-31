@@ -238,6 +238,10 @@ func (g *Guard) handleListLabels(ctx context.Context, _ *mcp.CallToolRequest, in
 	}
 	raw, err := g.upstream.CallTool(ctx, in.Account, "list_labels", map[string]any{})
 	if err != nil {
+		if errors.Is(err, core.ErrDataProtectionPolicy) {
+			g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_list_labels", Outcome: "blocked", Reason: "data_protection_policy"})
+			return nil, ListLabelsOut{}, gmailApprovalRequiredErr(in.Account)
+		}
 		return nil, ListLabelsOut{}, errors.New("upstream label list failed")
 	}
 	labels, err := parseLabels(raw)
@@ -270,6 +274,10 @@ func (g *Guard) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in Sea
 	}
 	excludeID, err := g.resolveExcludeLabelID(ctx, in.Account, pol)
 	if err != nil {
+		if errors.Is(err, core.ErrDataProtectionPolicy) {
+			g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_search", Outcome: "blocked", Reason: "data_protection_policy"})
+			return nil, SearchOut{}, gmailApprovalRequiredErr(in.Account)
+		}
 		g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_search", Outcome: "error", Reason: "exclude_label_lookup_failed"})
 		return nil, SearchOut{}, errors.New("unable to verify exclusion label policy")
 	}
@@ -278,7 +286,10 @@ func (g *Guard) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in Sea
 	if limit <= 0 || limit > pol.MaxSearchResults {
 		limit = pol.MaxSearchResults
 	}
-	guardedQuery := strings.TrimSpace(fmt.Sprintf("%s -label:%s -in:drafts", strings.TrimSpace(in.Query), pol.ExcludeLabel))
+	guardedQuery, qerr := buildGuardedSearchQuery(in.Query, pol.ExcludeLabel)
+	if qerr != nil {
+		return nil, SearchOut{}, qerr
+	}
 	raw, err := g.upstream.CallTool(ctx, in.Account, "search_threads", map[string]any{
 		"query":    guardedQuery,
 		"pageSize": limit,
@@ -433,6 +444,10 @@ func (g *Guard) handleGetAttachment(ctx context.Context, _ *mcp.CallToolRequest,
 	if !pol.AllowAttachments || g.attFetch == nil {
 		return nil, AttachmentContent{}, errors.New("attachments are disabled for this account")
 	}
+	if !g.limiter.Allow("gmail:"+in.Account+":attachment", pol.SearchRatePerMinute) {
+		g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_get_attachment", Outcome: "rate_limited"})
+		return nil, AttachmentContent{}, errors.New("attachment rate limit exceeded; try again shortly")
+	}
 	excludeID, err := g.resolveExcludeLabelID(ctx, in.Account, pol)
 	if err != nil {
 		return nil, AttachmentContent{}, errors.New("unable to verify exclusion label policy")
@@ -514,19 +529,12 @@ func (g *Guard) handleCreateDraft(ctx context.Context, _ *mcp.CallToolRequest, i
 		g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_create_draft", Outcome: "rate_limited"})
 		return nil, CreateDraftOut{}, errors.New("draft rate limit exceeded")
 	}
-	subject := strings.TrimSpace(core.StripInvisibleUnicode(in.Subject))
-	body := strings.TrimSpace(core.StripInvisibleUnicode(in.Body))
-	if subject == "" || body == "" {
-		return nil, CreateDraftOut{}, errors.New("subject and body are required")
-	}
-	// M5: Validate BOTH subject and body for sensitive/auth content, secrets, and auth URLs.
-	combinedDraft := subject + "\n" + body
-	if strings.Contains(combinedDraft, "[REDACTED:") ||
-		ClassifyText(combinedDraft).Quarantined ||
-		hasAuthURLInText(combinedDraft) ||
-		core.MaskSecrets(combinedDraft) != combinedDraft {
-		g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_create_draft", Outcome: "blocked", Reason: "sensitive_draft_content"})
-		return nil, CreateDraftOut{}, errors.New("refusing to create draft containing sensitive/auth content")
+	subject, body, verr := ValidateDraftContent(in.Subject, in.Body)
+	if verr != nil {
+		if strings.Contains(verr.Error(), "sensitive") {
+			g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_create_draft", Outcome: "blocked", Reason: "sensitive_draft_content"})
+		}
+		return nil, CreateDraftOut{}, verr
 	}
 
 	args := map[string]any{
@@ -537,6 +545,9 @@ func (g *Guard) handleCreateDraft(ctx context.Context, _ *mcp.CallToolRequest, i
 	if in.ReplyToMessageID != "" {
 		excludeID, err := g.resolveExcludeLabelID(ctx, in.Account, pol)
 		if err != nil {
+			if errors.Is(err, core.ErrDataProtectionPolicy) {
+				return nil, CreateDraftOut{}, gmailApprovalRequiredErr(in.Account)
+			}
 			return nil, CreateDraftOut{}, errors.New("unable to verify exclusion label policy")
 		}
 		raw, err := g.upstream.CallTool(ctx, in.Account, "get_message", map[string]any{
@@ -544,6 +555,9 @@ func (g *Guard) handleCreateDraft(ctx context.Context, _ *mcp.CallToolRequest, i
 			"messageFormat": "FULL_CONTENT",
 		})
 		if err != nil {
+			if errors.Is(err, core.ErrDataProtectionPolicy) {
+				return nil, CreateDraftOut{}, gmailApprovalRequiredErr(in.Account)
+			}
 			return nil, CreateDraftOut{}, errors.New(errNotFound)
 		}
 		pm, ok := parseMessageMap(raw, pol.AllowImageAttachments)
@@ -564,6 +578,10 @@ func (g *Guard) handleCreateDraft(ctx context.Context, _ *mcp.CallToolRequest, i
 
 	res, err := g.upstream.CallTool(ctx, in.Account, "create_draft", args)
 	if err != nil {
+		if errors.Is(err, core.ErrDataProtectionPolicy) {
+			g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_create_draft", Outcome: "blocked", Reason: "data_protection_policy"})
+			return nil, CreateDraftOut{}, gmailApprovalRequiredErr(in.Account)
+		}
 		g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_create_draft", Outcome: "error"})
 		return nil, CreateDraftOut{}, errors.New("upstream draft creation failed")
 	}
@@ -689,12 +707,61 @@ func parseLabels(raw map[string]any) ([]LabelInfo, error) {
 		if !ok {
 			return nil, errors.New("malformed list_labels response: label entry is not an object")
 		}
+		id := strField(m, "id", "labelId")
+		name := strField(m, "name")
+		if id == "" || name == "" {
+			return nil, errors.New("malformed list_labels response: label missing id or name")
+		}
 		out = append(out, LabelInfo{
-			ID:   strField(m, "id", "labelId"),
-			Name: strField(m, "name"),
+			ID:   id,
+			Name: name,
 		})
 	}
 	return out, nil
+}
+
+// ValidateDraftContent sanitizes and validates plain-text draft subject & body.
+// Shared between live draft creation and CLI --preview so previews never diverge.
+func ValidateDraftContent(rawSubject, rawBody string) (subject, body string, err error) {
+	subject = strings.TrimSpace(strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(core.StripInvisibleUnicode(rawSubject)))
+	body = strings.TrimSpace(core.StripInvisibleUnicode(rawBody))
+	if subject == "" || body == "" {
+		return "", "", errors.New("subject and body are required")
+	}
+	combined := subject + "\n" + body
+	if strings.Contains(combined, "[REDACTED:") ||
+		ClassifyText(combined).Quarantined ||
+		hasAuthURLInText(combined) ||
+		core.MaskSecrets(combined) != combined {
+		return "", "", errors.New("refusing to create draft containing sensitive/auth content")
+	}
+	return subject, body, nil
+}
+
+func buildGuardedSearchQuery(userQuery, excludeLabel string) (string, error) {
+	q := strings.TrimSpace(core.StripInvisibleUnicode(userQuery))
+	depth := 0
+	for _, r := range q {
+		if r == '(' {
+			depth++
+		} else if r == ')' {
+			depth--
+			if depth < 0 {
+				return "", errors.New("invalid search query: unbalanced parentheses")
+			}
+		}
+	}
+	if depth != 0 {
+		return "", errors.New("invalid search query: unbalanced parentheses")
+	}
+	lbl := strings.TrimSpace(excludeLabel)
+	if strings.ContainsAny(lbl, " \t\"") {
+		lbl = `"` + strings.ReplaceAll(lbl, `"`, "") + `"`
+	}
+	if q == "" {
+		return fmt.Sprintf("-label:%s -in:drafts", lbl), nil
+	}
+	return fmt.Sprintf("(%s) -label:%s -in:drafts", q, lbl), nil
 }
 
 func extractThreadIDs(raw map[string]any) []string {
