@@ -200,3 +200,19 @@ func TestTokenStoreKeyringBackend(t *testing.T) {
 		t.Fatalf("expected keyring client secret, got %q", got)
 	}
 }
+
+func TestParseOAuthCallbackURL(t *testing.T) {
+	code, err := parseOAuthCallbackURL("http://127.0.0.1:43210/callback?state=st123&code=cd456&scope=x", "st123")
+	if err != nil || code != "cd456" {
+		t.Fatalf("expected code cd456, got %q err=%v", code, err)
+	}
+	if _, err := parseOAuthCallbackURL("http://127.0.0.1:43210/callback?state=wrong&code=cd456", "st123"); err == nil {
+		t.Fatal("expected state mismatch error")
+	}
+	if _, err := parseOAuthCallbackURL("http://127.0.0.1:43210/callback?state=st123&error=access_denied", "st123"); err == nil {
+		t.Fatal("expected OAuth error to be rejected")
+	}
+	if _, err := parseOAuthCallbackURL("http://127.0.0.1:43210/callback?state=st123", "st123"); err == nil {
+		t.Fatal("expected missing code to be rejected")
+	}
+}
