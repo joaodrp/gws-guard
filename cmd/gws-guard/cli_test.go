@@ -170,3 +170,14 @@ func TestDoctorReportsPdftotextStatus(t *testing.T) {
 		t.Fatalf("expected doctor --json to include pdftotext warn check, got %q", stdout)
 	}
 }
+
+func TestReadClientSecretPiped(t *testing.T) {
+	var errBuf bytes.Buffer
+	got, err := readClientSecret(strings.NewReader("  my-test-secret \n"), &errBuf)
+	if err != nil || got != "my-test-secret" {
+		t.Fatalf("expected trimmed piped secret, got %q err=%v", got, err)
+	}
+	if errBuf.Len() != 0 {
+		t.Fatalf("expected no prompt on non-TTY stdin, got %q", errBuf.String())
+	}
+}
