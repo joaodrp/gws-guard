@@ -53,7 +53,7 @@ Anything `gws-guard` cannot make safe is excluded on purpose.
 
 ### Planned services
 
-Google Drive, Docs, and Tasks share the same [`core.ServiceGuard`](#extending-to-new-google-services) boundary and can be added without changing the core proxy.
+Google Drive, Docs, and Tasks are planned on the same security boundary. See [CONTRIBUTING.md](CONTRIBUTING.md) if you want to add a service.
 
 ## How it works
 
@@ -83,19 +83,13 @@ See [docs/threat-model.md](docs/threat-model.md) for trust boundaries, threat-to
 
 ## Install
 
-Requires Go 1.27+. Optional: `pdftotext` from [Poppler](https://poppler.freedesktop.org/) for PDF attachments.
+`gws-guard` ships as a single static binary for Linux and macOS (`amd64` and `arm64`), with no runtime dependencies. Optional: `pdftotext` from [Poppler](https://poppler.freedesktop.org/) for PDF attachments.
 
-```sh
-go install github.com/joaodrp/gws-guard/cmd/gws-guard@latest
-```
-
-Or build from source:
-
-```sh
-git clone https://github.com/joaodrp/gws-guard.git
-cd gws-guard
-go build -o ~/.local/bin/gws-guard ./cmd/gws-guard
-```
+| Channel | Command / Link |
+| --- | --- |
+| Prebuilt binary | Download from [GitHub Releases](https://github.com/joaodrp/gws-guard/releases/latest) and put `gws-guard` on your `PATH` |
+| [mise](https://mise.jdx.dev/) | `mise use -g github:joaodrp/gws-guard` |
+| Go (from source) | `go install github.com/joaodrp/gws-guard/cmd/gws-guard@latest` |
 
 ## Quickstart
 
@@ -296,10 +290,6 @@ gws-guard
 ├── completion  Generate bash/zsh/fish/powershell completions
 └── version     Print version (--json supported)
 ```
-
-## Extending to new Google services
-
-Implement `core.ServiceGuard` (`Name()`, `RegisterTools(*mcp.Server)`) under `internal/services/<name>/` and add its exact allowlisted endpoint in [internal/core/upstream.go](internal/core/upstream.go). New services inherit the OAuth scope jail, sanitizer, rate limiter, audit log, and optional UDS daemon automatically.
 
 ## Uninstall
 
