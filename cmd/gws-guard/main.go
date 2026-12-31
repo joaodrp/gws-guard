@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -290,7 +291,12 @@ func newAuthCmd(opts *globalOpts) *cobra.Command {
 					"granted_scopes": st.GrantedScopes,
 				})
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "authorized %s/%s (%d scopes)\n", opts.account, service, len(st.GrantedScopes))
+			stOut := newStyler(cmd.OutOrStdout())
+			fmt.Fprintf(cmd.OutOrStdout(), "%s %s %s\n",
+				stOut.badge("OK"),
+				stOut.bold(fmt.Sprintf("authorized %s/%s", opts.account, service)),
+				stOut.dim(fmt.Sprintf("(%d scopes)", len(st.GrantedScopes))),
+			)
 			return nil
 		},
 	}
@@ -337,20 +343,39 @@ func newApproveCmd(opts *globalOpts) *cobra.Command {
 
 			store := core.NewTokenStoreWithMode(cfg.DataDir, cfg.TokenStore)
 			lines := startLineReader(inFile)
+			stErr := newStyler(cmd.ErrOrStderr())
+			stOut := newStyler(cmd.OutOrStdout())
 			promptFn := func(p core.ElicitationPrompt) (string, bool, error) {
 				errW := cmd.ErrOrStderr()
-				fmt.Fprintf(errW, "\n--- Google Workspace MCP Approval (%s/%s: %s) ---\n", opts.account, service, p.Tool)
+				fmt.Fprintf(errW, "\n%s %s\n",
+					stErr.boldCyan("Google Workspace MCP Approval"),
+					stErr.dim(fmt.Sprintf("(%s/%s: %s)", opts.account, service, p.Tool)),
+				)
 				if p.Message != "" {
-					fmt.Fprintf(errW, "%s\n\n", p.Message)
+					fmt.Fprintf(errW, "%s\n\n", stErr.formatPromptMarkdown(p.Message))
 				}
 				if p.Question != "" {
-					fmt.Fprintf(errW, "%s\n", p.Question)
+					fmt.Fprintf(errW, "%s\n", stErr.bold(p.Question))
 				}
 				for i, lbl := range p.Labels {
-					fmt.Fprintf(errW, "  [%d] %s (%s)\n", i+1, lbl, p.Values[i])
+					num := fmt.Sprintf("[%d]", i+1)
+					val := p.Values[i]
+					if val == "ALLOW_TOOL_ALWAYS" {
+						fmt.Fprintf(errW, "  %s %s %s\n",
+							stErr.boldGreen(num),
+							stErr.bold(lbl),
+							stErr.green("("+val+" - recommended)"),
+						)
+					} else {
+						fmt.Fprintf(errW, "  %s %s %s\n",
+							stErr.cyan(num),
+							lbl,
+							stErr.dim("("+val+")"),
+						)
+					}
 				}
 				for {
-					fmt.Fprintf(errW, "Select 1-%d (or 'q' to decline): ", len(p.Values))
+					fmt.Fprintf(errW, "%s ", stErr.bold(fmt.Sprintf("Select 1-%d (or 'q' to decline):", len(p.Values))))
 					line, ok, rerr := readPromptLine(ctx, lines)
 					if rerr != nil {
 						fmt.Fprintln(errW)
@@ -367,7 +392,7 @@ func newApproveCmd(opts *globalOpts) *cobra.Command {
 					if perr == nil && idx >= 1 && idx <= len(p.Values) {
 						return p.Values[idx-1], true, nil
 					}
-					fmt.Fprintf(errW, "Invalid choice %q.\n", ans)
+					fmt.Fprintf(errW, "%s\n", stErr.yellow(fmt.Sprintf("Invalid choice %q.", ans)))
 				}
 			}
 
@@ -396,7 +421,7 @@ func newApproveCmd(opts *globalOpts) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				fmt.Fprintf(cmd.OutOrStdout(), "OK\t%s/gmail\tsearch_threads (prompted=%t)\n", opts.account, prompted)
+				fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s/gmail\t%s %s\n", stOut.badge("OK"), opts.account, stOut.bold("search_threads"), stOut.dim(fmt.Sprintf("(prompted=%t)", prompted)))
 
 				if arr, _ := res["threads"].([]any); len(arr) > 0 {
 					if m, _ := arr[0].(map[string]any); m != nil {
@@ -409,7 +434,7 @@ func newApproveCmd(opts *globalOpts) *cobra.Command {
 							if err != nil {
 								return err
 							}
-							fmt.Fprintf(cmd.OutOrStdout(), "OK\t%s/gmail\tget_thread (prompted=%t)\n", opts.account, thP)
+							fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s/gmail\t%s %s\n", stOut.badge("OK"), opts.account, stOut.bold("get_thread"), stOut.dim(fmt.Sprintf("(prompted=%t)", thP)))
 							if msgs, _ := thRes["messages"].([]any); len(msgs) > 0 {
 								if mm, _ := msgs[0].(map[string]any); mm != nil {
 									mid, _ := mm["id"].(string)
@@ -421,7 +446,7 @@ func newApproveCmd(opts *globalOpts) *cobra.Command {
 										if err != nil {
 											return err
 										}
-										fmt.Fprintf(cmd.OutOrStdout(), "OK\t%s/gmail\tget_message (prompted=%t)\n", opts.account, mP)
+										fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s/gmail\t%s %s\n", stOut.badge("OK"), opts.account, stOut.bold("get_message"), stOut.dim(fmt.Sprintf("(prompted=%t)", mP)))
 									}
 								}
 							}
@@ -450,19 +475,19 @@ func newApproveCmd(opts *globalOpts) *cobra.Command {
 				if err != nil {
 					lowErr := strings.ToLower(err.Error())
 					if strings.Contains(lowErr, "dlp") || strings.Contains(lowErr, "grounding policies") {
-						fmt.Fprintf(cmd.OutOrStdout(), "WARN\t%s/calendar\tlist_calendars blocked by Google Calendar DLP (shared/subscribed external calendar); continuing with primary\n", opts.account)
+						fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s/calendar\t%s\n", stOut.badge("WARN"), opts.account, stOut.yellow("list_calendars blocked by Google Calendar DLP (shared/subscribed external calendar); continuing with primary"))
 					} else {
 						return err
 					}
 				} else {
-					fmt.Fprintf(cmd.OutOrStdout(), "OK\t%s/calendar\tlist_calendars (prompted=%t)\n", opts.account, calP)
+					fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s/calendar\t%s %s\n", stOut.badge("OK"), opts.account, stOut.bold("list_calendars"), stOut.dim(fmt.Sprintf("(prompted=%t)", calP)))
 				}
 
 				evRes, evP, err := core.CallToolWithElicitation(ctx, hc, endpoint, version, "list_events", map[string]any{"calendarId": "primary", "pageSize": 1}, promptFn)
 				if err != nil {
 					return err
 				}
-				fmt.Fprintf(cmd.OutOrStdout(), "OK\t%s/calendar\tlist_events (prompted=%t)\n", opts.account, evP)
+				fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s/calendar\t%s %s\n", stOut.badge("OK"), opts.account, stOut.bold("list_events"), stOut.dim(fmt.Sprintf("(prompted=%t)", evP)))
 				if evs, _ := evRes["events"].([]any); len(evs) > 0 {
 					if em, _ := evs[0].(map[string]any); em != nil {
 						eid, _ := em["id"].(string)
@@ -474,14 +499,14 @@ func newApproveCmd(opts *globalOpts) *cobra.Command {
 							if err != nil {
 								return err
 							}
-							fmt.Fprintf(cmd.OutOrStdout(), "OK\t%s/calendar\tget_event (prompted=%t)\n", opts.account, geP)
+							fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s/calendar\t%s %s\n", stOut.badge("OK"), opts.account, stOut.bold("get_event"), stOut.dim(fmt.Sprintf("(prompted=%t)", geP)))
 						}
 					}
 				}
 			default:
 				return &cliError{Code: "INVALID_USAGE", ExitCode: exitUsage, Message: fmt.Sprintf("unsupported service %q (expected gmail or calendar)", service)}
 			}
-			fmt.Fprintf(cmd.ErrOrStderr(), "\nReview or revoke saved approvals anytime at https://studio.workspace.google.com/settings\n")
+			fmt.Fprintf(cmd.ErrOrStderr(), "\n%s %s\n", stErr.dim("Review or revoke saved approvals anytime at"), stErr.cyan("https://studio.workspace.google.com/settings"))
 			return nil
 		},
 	}
@@ -510,27 +535,44 @@ func newDoctorCmd(opts *globalOpts) *cobra.Command {
 				Error   string   `json:"error,omitempty"`
 			}
 			results := make([]checkResult, 0)
+			var outRows, outStyled [][]string
+			stOut := newStyler(cmd.OutOrStdout())
+			stErr := newStyler(cmd.ErrOrStderr())
 			failed := false
 			check := func(name, svc string, req []string, expectedClientID string) {
 				st, err := store.Load(name, svc, req, nil)
 				if err == nil && (expectedClientID == "" || st.ClientID == "" || st.ClientID != expectedClientID) {
 					err = errors.New("stored token client_id missing or mismatch")
 				}
+				target := name + "/" + svc
 				if err != nil {
 					failed = true
 					results = append(results, checkResult{Account: name, Service: svc, Status: "fail", Error: err.Error()})
 					if !opts.jsonOut {
-						fmt.Fprintf(cmd.ErrOrStderr(), "FAIL\t%s/%s\t%v\n", name, svc, err)
+						if isWriterTTY(cmd.OutOrStdout()) {
+							outRows = append(outRows, []string{"FAIL", target, err.Error()})
+							outStyled = append(outStyled, []string{stOut.badge("FAIL"), stOut.bold(target), stOut.red(err.Error())})
+						} else {
+							fmt.Fprintf(cmd.ErrOrStderr(), "%s\t%s\t%v\n", stErr.badge("FAIL"), target, err)
+						}
 					}
 					return
 				}
 				results = append(results, checkResult{Account: name, Service: svc, Status: "ok", Scopes: st.GrantedScopes})
 				if !opts.jsonOut {
-					fmt.Fprintf(cmd.OutOrStdout(), "OK\t%s/%s\t%s\n", name, svc, strings.Join(st.GrantedScopes, ","))
+					scopeList := strings.Join(st.GrantedScopes, ",")
+					outRows = append(outRows, []string{"OK", target, scopeList})
+					outStyled = append(outStyled, []string{stOut.badge("OK"), stOut.bold(target), stOut.dim(scopeList)})
 				}
 			}
+			names := make([]string, 0, len(cfg.Accounts))
+			for name := range cfg.Accounts {
+				names = append(names, name)
+			}
+			sort.Strings(names)
 			anyAttachments := false
-			for name, acc := range cfg.Accounts {
+			for _, name := range names {
+				acc := cfg.Accounts[name]
 				if acc.Gmail != nil && acc.Gmail.Enabled {
 					if acc.Gmail.AllowAttachments {
 						anyAttachments = true
@@ -546,14 +588,23 @@ func newDoctorCmd(opts *globalOpts) *cobra.Command {
 					msg := "pdftotext not found (install poppler for PDF attachments: brew install poppler / apt install poppler-utils / pacman -S poppler)"
 					results = append(results, checkResult{Account: "deps", Service: "pdftotext", Status: "warn", Error: msg})
 					if !opts.jsonOut {
-						fmt.Fprintf(cmd.ErrOrStderr(), "WARN\tdeps/pdftotext\t%s\n", msg)
+						if isWriterTTY(cmd.OutOrStdout()) {
+							outRows = append(outRows, []string{"WARN", "deps/pdftotext", msg})
+							outStyled = append(outStyled, []string{stOut.badge("WARN"), stOut.bold("deps/pdftotext"), stOut.yellow(msg)})
+						} else {
+							fmt.Fprintf(cmd.ErrOrStderr(), "%s\tdeps/pdftotext\t%s\n", stErr.badge("WARN"), msg)
+						}
 					}
 				} else {
 					results = append(results, checkResult{Account: "deps", Service: "pdftotext", Status: "ok"})
 					if !opts.jsonOut {
-						fmt.Fprintf(cmd.OutOrStdout(), "OK\tdeps/pdftotext\t%s\n", bin)
+						outRows = append(outRows, []string{"OK", "deps/pdftotext", bin})
+						outStyled = append(outStyled, []string{stOut.badge("OK"), stOut.bold("deps/pdftotext"), stOut.dim(bin)})
 					}
 				}
+			}
+			if !opts.jsonOut && len(outRows) > 0 {
+				writeTable(cmd.OutOrStdout(), outRows, outStyled)
 			}
 			if opts.jsonOut {
 				_ = writeJSON(cmd.OutOrStdout(), map[string]any{"checks": results, "ok": !failed})
@@ -714,15 +765,16 @@ func classifyError(err error) *cliError {
 	}
 }
 
-func writeCLIError(w interface{ Write([]byte) (int, error) }, ce *cliError, asJSON bool) {
+func writeCLIError(w io.Writer, ce *cliError, asJSON bool) {
 	if asJSON {
 		b, _ := json.Marshal(map[string]any{"error": ce})
 		_, _ = fmt.Fprintln(w, string(b))
 		return
 	}
-	_, _ = fmt.Fprintf(w, "Error: %s\n", ce.Message)
+	st := newStyler(w)
+	_, _ = fmt.Fprintf(w, "%s %s\n", st.boldRed("Error:"), ce.Message)
 	if ce.Run != "" {
-		_, _ = fmt.Fprintf(w, "Run: %s\n", ce.Run)
+		_, _ = fmt.Fprintf(w, "%s %s\n", st.cyan("Run:"), st.bold(ce.Run))
 	}
 }
 
@@ -757,12 +809,20 @@ func readPromptLine(ctx context.Context, lines <-chan string) (string, bool, err
 }
 
 func writeApprovePreamble(w io.Writer, account, service string) {
+	st := newStyler(w)
 	_, _ = fmt.Fprintf(w,
-		"Google Workspace MCP one-time approval for %s/%s\n"+
-			"- Workspace org accounts block external-sender reads on MCP until you approve each read tool.\n"+
-			"- Google triggers the prompt by quoting an example item from your account; nothing is stored or sent to an LLM.\n"+
-			"- Pick 'Always allow this tool' (ALLOW_TOOL_ALWAYS) for headless agent runs (valid 90 days; revoke at https://studio.workspace.google.com/settings).\n",
-		account, service,
+		"%s %s\n"+
+			"%s\n"+
+			"%s\n"+
+			"%s %s %s %s\n",
+		st.bold("Google Workspace MCP one-time approval for"),
+		st.boldCyan(account+"/"+service),
+		st.dim("- Workspace org accounts block external-sender reads on MCP until you approve each read tool."),
+		st.dim("- Google triggers the prompt by quoting an example item from your account; nothing is stored or sent to an LLM."),
+		st.dim("- Pick"),
+		st.boldGreen("'Always allow this tool' (ALLOW_TOOL_ALWAYS)"),
+		st.dim("for headless agent runs (valid 90 days; revoke at"),
+		st.cyan("https://studio.workspace.google.com/settings")+st.dim(")."),
 	)
 }
 

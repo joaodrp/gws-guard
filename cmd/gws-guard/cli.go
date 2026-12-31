@@ -190,9 +190,16 @@ func newGmailAccountsCmd(opts *globalOpts) *cobra.Command {
 				emitEmpty(cmd.OutOrStdout(), "No Gmail accounts configured.")
 				return nil
 			}
+			st := newStyler(cmd.OutOrStdout())
+			rows := make([][]string, 0, len(out.Accounts))
+			styled := make([][]string, 0, len(out.Accounts))
 			for _, a := range out.Accounts {
-				fmt.Fprintf(cmd.OutOrStdout(), "%s\tdrafts=%t\tattachments=%t\n", a.Account, a.AllowDrafts, a.AllowAttachments)
+				d := fmt.Sprintf("drafts=%t", a.AllowDrafts)
+				att := fmt.Sprintf("attachments=%t", a.AllowAttachments)
+				rows = append(rows, []string{a.Account, d, att})
+				styled = append(styled, []string{st.bold(a.Account), st.dim(d), st.dim(att)})
 			}
+			writeTable(cmd.OutOrStdout(), rows, styled)
 			return nil
 		},
 	})
@@ -238,9 +245,15 @@ func newGmailLabelsCmd(opts *globalOpts) *cobra.Command {
 				emitEmpty(cmd.OutOrStdout(), "No labels found.")
 				return nil
 			}
+			st := newStyler(cmd.OutOrStdout())
+			rows := make([][]string, 0, len(out.Labels))
+			styled := make([][]string, 0, len(out.Labels))
 			for _, l := range out.Labels {
-				fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\n", l.ID, oneLine(l.Name))
+				name := oneLine(l.Name)
+				rows = append(rows, []string{l.ID, name})
+				styled = append(styled, []string{st.dim(l.ID), st.bold(name)})
 			}
+			writeTable(cmd.OutOrStdout(), rows, styled)
 			return nil
 		},
 	})
@@ -316,9 +329,15 @@ func newGmailMessagesCmd(opts *globalOpts) *cobra.Command {
 				emitEmpty(cmd.OutOrStdout(), "No matching messages.")
 				return nil
 			}
+			st := newStyler(cmd.OutOrStdout())
+			rows := make([][]string, 0, len(out.Messages))
+			styled := make([][]string, 0, len(out.Messages))
 			for _, m := range out.Messages {
-				fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\t%s\n", m.MessageID, oneLine(m.Date), oneLine(m.From), oneLine(m.Subject))
+				d, f, s := oneLine(m.Date), oneLine(m.From), oneLine(m.Subject)
+				rows = append(rows, []string{m.MessageID, d, f, s})
+				styled = append(styled, []string{st.dim(m.MessageID), st.dim(d), st.cyan(f), st.bold(s)})
 			}
+			writeTable(cmd.OutOrStdout(), rows, styled)
 			return nil
 		},
 	}
@@ -367,15 +386,29 @@ func newGmailMessagesCmd(opts *globalOpts) *cobra.Command {
 }
 
 func printMessagePlain(w io.Writer, m gmail.SanitizedMessage) {
-	fmt.Fprintf(w, "ID: %s\nThread: %s\nFrom: %s\n", m.MessageID, m.ThreadID, m.From)
+	st := newStyler(w)
+	fmt.Fprintf(w, "%s %s\n%s %s\n%s %s\n",
+		st.dim("ID:"), m.MessageID,
+		st.dim("Thread:"), m.ThreadID,
+		st.dim("From:"), st.cyan(m.From),
+	)
 	if m.To != "" {
-		fmt.Fprintf(w, "To: %s\n", m.To)
+		fmt.Fprintf(w, "%s %s\n", st.dim("To:"), m.To)
 	}
-	fmt.Fprintf(w, "Date: %s\nSubject: %s\n\n%s\n", m.Date, m.Subject, m.Body)
+	fmt.Fprintf(w, "%s %s\n%s %s\n\n%s\n",
+		st.dim("Date:"), st.dim(m.Date),
+		st.dim("Subject:"), st.bold(m.Subject),
+		m.Body,
+	)
 	if len(m.Attachments) > 0 {
-		fmt.Fprintln(w, "\nAttachments:")
+		fmt.Fprintf(w, "\n%s\n", st.bold("Attachments:"))
 		for _, a := range m.Attachments {
-			fmt.Fprintf(w, "  %s\t%s\t%s\tallowed=%t\n", a.AttachmentID, oneLine(a.Filename), a.MimeType, a.Allowed)
+			fmt.Fprintf(w, "  %s\t%s\t%s\t%s\n",
+				st.cyan(a.AttachmentID),
+				st.bold(oneLine(a.Filename)),
+				st.dim(a.MimeType),
+				st.dim(fmt.Sprintf("allowed=%t", a.Allowed)),
+			)
 		}
 	}
 }
@@ -635,9 +668,15 @@ func newCalendarAccountsCmd(opts *globalOpts) *cobra.Command {
 				emitEmpty(cmd.OutOrStdout(), "No Calendar accounts configured.")
 				return nil
 			}
+			st := newStyler(cmd.OutOrStdout())
+			rows := make([][]string, 0, len(out.Accounts))
+			styled := make([][]string, 0, len(out.Accounts))
 			for _, a := range out.Accounts {
-				fmt.Fprintf(cmd.OutOrStdout(), "%s\twrites=%t\n", a.Account, a.AllowWrites)
+				w := fmt.Sprintf("writes=%t", a.AllowWrites)
+				rows = append(rows, []string{a.Account, w})
+				styled = append(styled, []string{st.bold(a.Account), st.dim(w)})
 			}
+			writeTable(cmd.OutOrStdout(), rows, styled)
 			return nil
 		},
 	})
@@ -683,9 +722,15 @@ func newCalendarCalendarsCmd(opts *globalOpts) *cobra.Command {
 				emitEmpty(cmd.OutOrStdout(), "No accessible calendars.")
 				return nil
 			}
+			st := newStyler(cmd.OutOrStdout())
+			rows := make([][]string, 0, len(out.Calendars))
+			styled := make([][]string, 0, len(out.Calendars))
 			for _, c := range out.Calendars {
-				fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\n", c.ID, oneLine(c.Summary), c.TimeZone)
+				sum := oneLine(c.Summary)
+				rows = append(rows, []string{c.ID, sum, c.TimeZone})
+				styled = append(styled, []string{st.dim(c.ID), st.bold(sum), st.dim(c.TimeZone)})
 			}
+			writeTable(cmd.OutOrStdout(), rows, styled)
 			return nil
 		},
 	})
@@ -745,9 +790,15 @@ func newCalendarEventsCmd(opts *globalOpts) *cobra.Command {
 				emitEmpty(cmd.OutOrStdout(), "No events found.")
 				return nil
 			}
+			st := newStyler(cmd.OutOrStdout())
+			rows := make([][]string, 0, len(out.Events))
+			styled := make([][]string, 0, len(out.Events))
 			for _, e := range out.Events {
-				fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\t%s\n", e.ID, e.Start, e.End, oneLine(e.Summary))
+				sum := oneLine(e.Summary)
+				rows = append(rows, []string{e.ID, e.Start, e.End, sum})
+				styled = append(styled, []string{st.dim(e.ID), st.cyan(e.Start), st.dim(e.End), st.bold(sum)})
 			}
+			writeTable(cmd.OutOrStdout(), rows, styled)
 			return nil
 		},
 	}
@@ -790,9 +841,15 @@ func newCalendarEventsCmd(opts *globalOpts) *cobra.Command {
 			if err := json.Unmarshal(raw, &e); err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "ID: %s\nSummary: %s\nStart: %s\nEnd: %s\n", e.ID, e.Summary, e.Start, e.End)
+			st := newStyler(cmd.OutOrStdout())
+			fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n%s %s\n%s %s\n%s %s\n",
+				st.dim("ID:"), e.ID,
+				st.dim("Summary:"), st.bold(e.Summary),
+				st.dim("Start:"), st.cyan(e.Start),
+				st.dim("End:"), st.dim(e.End),
+			)
 			if e.Location != "" {
-				fmt.Fprintf(cmd.OutOrStdout(), "Location: %s\n", e.Location)
+				fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n", st.dim("Location:"), e.Location)
 			}
 			if e.Description != "" {
 				fmt.Fprintf(cmd.OutOrStdout(), "\n%s\n", e.Description)
