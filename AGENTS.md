@@ -15,7 +15,7 @@ The Go binary (`cmd/gws-guard` + `internal/services/*`) is the source of truth f
 
 - Logos (`docs/assets/logo-dark.svg`, `docs/assets/logo-light.svg`) are intentionally service-agnostic and should rarely need changes.
 - After editing `docs/assets/social-preview.html`, run `./scripts/render-assets` to regenerate `docs/assets/social-preview.png` and `docs/assets/social-preview.sha256`.
-- When `social-preview.png` changes, remind the maintainer to upload it in GitHub Repo Settings -> Social preview.
+- When `social-preview.png` changes, upload it in GitHub Repo Settings -> Social preview and verify sync with `./scripts/check-social-preview`.
 
 ## Verification
 
