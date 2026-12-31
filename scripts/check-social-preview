@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Verify that GitHub's hosted repo social preview matches docs/assets/social-preview.png byte-for-byte.
+set -euo pipefail
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+PNG="${1:-$ROOT/docs/assets/social-preview.png}"
+
+if [[ ! -f $PNG ]]; then
+  echo "check-social-preview: missing local file $PNG (run ./scripts/render-assets)" >&2
+  exit 1
+fi
+
+REPO="${GITHUB_REPOSITORY:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}"
+OWNER="${REPO%%/*}"
+NAME="${REPO#*/}"
+
+read -r CUSTOM URL < <(
+  gh api graphql \
+    -F owner="$OWNER" \
+    -F name="$NAME" \
+    -f query='query($owner:String!,$name:String!){ repository(owner:$owner,name:$name){ usesCustomOpenGraphImage openGraphImageUrl } }' \
+    -q '.data.repository | "\(.usesCustomOpenGraphImage) \(.openGraphImageUrl)"'
+)
+
+if [[ $CUSTOM != "true" ]]; then
+  echo "check-social-preview: no custom social preview uploaded on GitHub for $REPO" >&2
+  echo "Upload $PNG at https://github.com/$REPO/settings (Social preview -> Edit)" >&2
+  exit 1
+fi
+
+LOCAL_SHA="$(sha256sum "$PNG" | awk '{print $1}')"
+REMOTE_SHA="$(curl -fsSL "$URL" | sha256sum | awk '{print $1}')"
+
+if [[ $LOCAL_SHA != "$REMOTE_SHA" ]]; then
+  echo "check-social-preview: hosted social preview drifted from $PNG" >&2
+  echo "  local:  $LOCAL_SHA" >&2
+  echo "  remote: $REMOTE_SHA" >&2
+  echo "Upload $PNG at https://github.com/$REPO/settings (Social preview -> Edit)" >&2
+  exit 1
+fi
+
+echo "OK: GitHub social preview matches $PNG ($LOCAL_SHA)"
