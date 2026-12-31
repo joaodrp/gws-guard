@@ -140,3 +140,81 @@ func TestCalendarGuardDetectsDLPApprovalRequired(t *testing.T) {
 		t.Fatalf("get_event: expected %q in error, got %v", want, err)
 	}
 }
+
+type listCalsOnlyDLPMock struct {
+	listEventsCalls int
+}
+
+func (m *listCalsOnlyDLPMock) CallTool(_ context.Context, _, tool string, _ map[string]any) (map[string]any, error) {
+	switch tool {
+	case "list_calendars":
+		return nil, core.ErrDataProtectionPolicy
+	case "list_events":
+		m.listEventsCalls++
+		return map[string]any{
+			"summary":  "user@company.example",
+			"timeZone": "Europe/Lisbon",
+			"events": []any{
+				map[string]any{
+					"id":      "ev_biz_1",
+					"summary": "Client sync",
+					"start":   map[string]any{"dateTime": "2026-12-31T14:00:00Z"},
+					"end":     map[string]any{"dateTime": "2026-12-31T14:30:00Z"},
+				},
+			},
+		}, nil
+	}
+	return map[string]any{}, nil
+}
+
+func TestCalendarGuardPrimaryFallbackOnlyWhenNoExclusions(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. No exclusions configured: list_calendars DLP falls back safely to primary.
+	openCfg := &core.Config{
+		Accounts: map[string]*core.AccountConfig{
+			"business": {Calendar: &core.CalendarPolicy{Enabled: true, MaxEvents: 25}},
+		},
+	}
+	up1 := &listCalsOnlyDLPMock{}
+	g1 := NewGuard(openCfg, up1, nil, core.NewRateLimiter())
+	_, cals, err := g1.handleListCalendars(ctx, nil, AccountIn{Account: "business"})
+	if err != nil || len(cals.Calendars) != 1 || cals.Calendars[0].ID != "primary" || cals.Calendars[0].Summary != "user@company.example" {
+		t.Fatalf("expected primary fallback calendar, got %+v err=%v", cals, err)
+	}
+	_, evs, err := g1.handleListEvents(ctx, nil, ListEventsIn{Account: "business", CalendarID: "primary"})
+	if err != nil || len(evs.Events) != 1 || evs.Events[0].ID != "ev_biz_1" {
+		t.Fatalf("expected primary fallback events, got %+v err=%v", evs, err)
+	}
+
+	// 2. Display-name exclusions ("Private", "No-LLM") that do NOT match primary summary:
+	//    primary is allowed, while any secondary/opaque ID stays strictly blocked.
+	exclNameCfg := &core.Config{
+		Accounts: map[string]*core.AccountConfig{
+			"business": {Calendar: &core.CalendarPolicy{Enabled: true, ExcludeCalendars: []string{"Private", "No-LLM"}, MaxEvents: 25}},
+		},
+	}
+	up2 := &listCalsOnlyDLPMock{}
+	g2 := NewGuard(exclNameCfg, up2, nil, core.NewRateLimiter())
+	if _, evs, err := g2.handleListEvents(ctx, nil, ListEventsIn{Account: "business", CalendarID: "primary"}); err != nil || len(evs.Events) != 1 {
+		t.Fatalf("expected primary events allowed when primary summary != Private/No-LLM, got %+v err=%v", evs, err)
+	}
+	if _, _, err := g2.handleListEvents(ctx, nil, ListEventsIn{Account: "business", CalendarID: "opaque_priv@group.calendar.google.com"}); err == nil {
+		t.Fatal("expected non-primary calendar ID to remain strictly blocked in primary fallback mode")
+	}
+
+	// 3. Email/ID exclusion or explicit primary exclusion: MUST stay fail-closed and never probe list_events.
+	exclIDCfg := &core.Config{
+		Accounts: map[string]*core.AccountConfig{
+			"business": {Calendar: &core.CalendarPolicy{Enabled: true, ExcludeCalendars: []string{"user@company.example"}, MaxEvents: 25}},
+		},
+	}
+	up3 := &listCalsOnlyDLPMock{}
+	g3 := NewGuard(exclIDCfg, up3, nil, core.NewRateLimiter())
+	if _, _, err := g3.handleListEvents(ctx, nil, ListEventsIn{Account: "business", CalendarID: "primary"}); err == nil || !strings.Contains(err.Error(), "gws-guard approve --account business --service calendar") {
+		t.Fatalf("expected fail-closed approval error when email/ID exclusion is set, got %v", err)
+	}
+	if up3.listEventsCalls != 0 {
+		t.Fatalf("expected 0 list_events calls when fail-closed on email exclusion, got %d", up3.listEventsCalls)
+	}
+}

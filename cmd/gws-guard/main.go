@@ -448,9 +448,15 @@ func newApproveCmd(opts *globalOpts) *cobra.Command {
 
 				_, calP, err := core.CallToolWithElicitation(ctx, hc, endpoint, version, "list_calendars", map[string]any{}, promptFn)
 				if err != nil {
-					return err
+					lowErr := strings.ToLower(err.Error())
+					if strings.Contains(lowErr, "dlp") || strings.Contains(lowErr, "grounding policies") {
+						fmt.Fprintf(cmd.OutOrStdout(), "WARN\t%s/calendar\tlist_calendars blocked by Google Calendar DLP (shared/subscribed external calendar); continuing with primary\n", opts.account)
+					} else {
+						return err
+					}
+				} else {
+					fmt.Fprintf(cmd.OutOrStdout(), "OK\t%s/calendar\tlist_calendars (prompted=%t)\n", opts.account, calP)
 				}
-				fmt.Fprintf(cmd.OutOrStdout(), "OK\t%s/calendar\tlist_calendars (prompted=%t)\n", opts.account, calP)
 
 				evRes, evP, err := core.CallToolWithElicitation(ctx, hc, endpoint, version, "list_events", map[string]any{"calendarId": "primary", "pageSize": 1}, promptFn)
 				if err != nil {
@@ -643,8 +649,9 @@ func buildGuards(ctx context.Context, cfg *core.Config, audit *core.AuditLogger)
 				}
 			}
 			gmailUpstreams.byAccount[name] = &core.MCPAccountUpstream{
-				Endpoint:   acc.Gmail.Endpoint,
-				HTTPClient: core.NewJailedHTTPClient(core.DefaultGmailRules(), ts),
+				Endpoint:      acc.Gmail.Endpoint,
+				HTTPClient:    core.NewJailedHTTPClient(core.DefaultGmailRules(), ts),
+				ClientVersion: version,
 			}
 		}
 		if acc.Calendar != nil && acc.Calendar.Enabled {
@@ -665,8 +672,9 @@ func buildGuards(ctx context.Context, cfg *core.Config, audit *core.AuditLogger)
 				}
 			}
 			calUpstreams.byAccount[name] = &core.MCPAccountUpstream{
-				Endpoint:   acc.Calendar.Endpoint,
-				HTTPClient: core.NewJailedHTTPClient(core.DefaultCalendarRules(), ts),
+				Endpoint:      acc.Calendar.Endpoint,
+				HTTPClient:    core.NewJailedHTTPClient(core.DefaultCalendarRules(), ts),
+				ClientVersion: version,
 			}
 		}
 	}

@@ -326,3 +326,53 @@ func TestClassifyUpstreamToolError(t *testing.T) {
 		t.Fatalf("expected sanitized generic upstream error, got %v", err)
 	}
 }
+
+func TestMCPAccountUpstreamCallToolUses20260728AndMapsInputRequired(t *testing.T) {
+	mode := "complete"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("MCP-Protocol-Version") != mcpElicitationProtocolVersion {
+			t.Errorf("expected MCP-Protocol-Version=%q, got %q", mcpElicitationProtocolVersion, r.Header.Get("MCP-Protocol-Version"))
+		}
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		params, _ := req["params"].(map[string]any)
+		meta, _ := params["_meta"].(map[string]any)
+		if meta["io.modelcontextprotocol/protocolVersion"] != mcpElicitationProtocolVersion {
+			t.Errorf("missing 2026-07-28 _meta protocolVersion: %+v", meta)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if mode == "input_required" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result":  map[string]any{"resultType": "input_required", "requestState": "s1"},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result": map[string]any{
+				"resultType": "complete",
+				"content":    []any{map[string]any{"type": "text", "text": `{"threads":[{"id":"t99"}]}`}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	up := &MCPAccountUpstream{Endpoint: srv.URL, HTTPClient: srv.Client()}
+	res, err := up.CallTool(context.Background(), "search_threads", map[string]any{"query": "in:inbox"})
+	if err != nil {
+		t.Fatalf("CallTool complete failed: %v", err)
+	}
+	if arr, _ := res["threads"].([]any); len(arr) != 1 {
+		t.Fatalf("expected 1 thread, got %+v", res)
+	}
+
+	mode = "input_required"
+	if _, err := up.CallTool(context.Background(), "search_threads", map[string]any{"query": "in:inbox"}); !errors.Is(err, ErrDataProtectionPolicy) {
+		t.Fatalf("expected ErrDataProtectionPolicy on input_required, got %v", err)
+	}
+}
