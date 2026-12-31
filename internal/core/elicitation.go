@@ -90,10 +90,16 @@ func CallToolWithElicitation(
 			return nil, prompted, errors.New(msg)
 		}
 
-		return extractJSONPayloadFromResult(resObj), prompted, nil
+		payload, perr := extractJSONPayloadFromResult(resObj)
+		if perr != nil {
+			return nil, prompted, perr
+		}
+		return payload, prompted, nil
 	}
 	return nil, prompted, errors.New("exceeded maximum elicitation rounds")
 }
+
+const maxMCPResponseBytes = 4 * 1024 * 1024
 
 func postMCPToolCall(
 	ctx context.Context,
@@ -155,18 +161,27 @@ func postMCPToolCall(
 	if err != nil {
 		return nil, err
 	}
-	rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxMCPResponseBytes+1))
 	_ = resp.Body.Close()
 	if readErr != nil {
 		return nil, readErr
+	}
+	if len(rawBody) > maxMCPResponseBytes {
+		return nil, errors.New("upstream MCP response exceeded maximum size")
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("upstream MCP returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rawBody)))
 	}
 
-	rpcPayload, err := decodeMCPHTTPResponse(resp.Header.Get("Content-Type"), rawBody)
+	rpcPayload, err := decodeMCPHTTPResponse(resp.Header.Get("Content-Type"), rawBody, reqID)
 	if err != nil {
 		return nil, err
+	}
+	if ver, _ := rpcPayload["jsonrpc"].(string); ver != "2.0" {
+		return nil, errors.New("malformed MCP JSON-RPC response: invalid jsonrpc version")
+	}
+	if !matchesJSONRPCID(rpcPayload["id"], reqID) {
+		return nil, errors.New("malformed MCP JSON-RPC response: mismatched request id")
 	}
 	if errObj, hasErr := rpcPayload["error"].(map[string]any); hasErr && errObj != nil {
 		msg, _ := errObj["message"].(string)
@@ -179,29 +194,75 @@ func postMCPToolCall(
 	return resObj, nil
 }
 
-func decodeMCPHTTPResponse(contentType string, raw []byte) (map[string]any, error) {
+func matchesJSONRPCID(raw any, want int64) bool {
+	switch v := raw.(type) {
+	case float64:
+		return int64(v) == want && float64(int64(v)) == v
+	case int64:
+		return v == want
+	case json.Number:
+		n, err := v.Int64()
+		return err == nil && n == want
+	default:
+		return false
+	}
+}
+
+func decodeMCPHTTPResponse(contentType string, raw []byte, wantID int64) (map[string]any, error) {
 	if strings.Contains(strings.ToLower(contentType), "text/event-stream") {
 		sc := bufio.NewScanner(bytes.NewReader(raw))
-		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
-		var last map[string]any
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if !strings.HasPrefix(line, "data:") {
-				continue
+		sc.Buffer(make([]byte, 64*1024), maxMCPResponseBytes)
+		var dataLines []string
+		var matched map[string]any
+		flush := func() error {
+			if len(dataLines) == 0 {
+				return nil
 			}
-			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			payload := strings.TrimSpace(strings.Join(dataLines, "\n"))
+			dataLines = dataLines[:0]
 			if payload == "" || payload == "[DONE]" {
-				continue
+				return nil
 			}
 			var m map[string]any
-			if err := json.Unmarshal([]byte(payload), &m); err == nil {
-				last = m
+			if err := json.Unmarshal([]byte(payload), &m); err != nil {
+				return fmt.Errorf("parse MCP SSE JSON event: %w", err)
+			}
+			if _, hasID := m["id"]; hasID {
+				if !matchesJSONRPCID(m["id"], wantID) {
+					return nil
+				}
+				if matched != nil {
+					return errors.New("ambiguous MCP SSE response: multiple matching JSON-RPC responses")
+				}
+				matched = m
+			}
+			return nil
+		}
+		for sc.Scan() {
+			line := strings.TrimRight(sc.Text(), "\r")
+			if line == "" {
+				if err := flush(); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			if strings.HasPrefix(line, ":") {
+				continue
+			}
+			if strings.HasPrefix(line, "data:") {
+				dataLines = append(dataLines, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
 			}
 		}
-		if last != nil {
-			return last, nil
+		if err := sc.Err(); err != nil {
+			return nil, fmt.Errorf("read MCP SSE stream: %w", err)
 		}
-		return nil, errors.New("empty SSE response from MCP server")
+		if err := flush(); err != nil {
+			return nil, err
+		}
+		if matched != nil {
+			return matched, nil
+		}
+		return nil, errors.New("missing matching JSON-RPC response in MCP SSE stream")
 	}
 	var m map[string]any
 	if err := json.Unmarshal(raw, &m); err != nil {
@@ -256,25 +317,35 @@ func parseElicitationChallenge(toolName string, resObj map[string]any) (Elicitat
 
 func extractTextFromResult(resObj map[string]any) string {
 	arr, _ := resObj["content"].([]any)
+	var parts []string
 	for _, it := range arr {
 		m, _ := it.(map[string]any)
 		if t, _ := m["text"].(string); t != "" {
-			return t
+			parts = append(parts, t)
 		}
 	}
-	return ""
+	return strings.Join(parts, "\n")
 }
 
-func extractJSONPayloadFromResult(resObj map[string]any) map[string]any {
-	if sc, ok := resObj["structuredContent"].(map[string]any); ok {
-		return sc
-	}
-	txt := extractTextFromResult(resObj)
-	if txt != "" {
-		var m map[string]any
-		if err := json.Unmarshal([]byte(txt), &m); err == nil {
-			return m
+func extractJSONPayloadFromResult(resObj map[string]any) (map[string]any, error) {
+	if rawSC, hasSC := resObj["structuredContent"]; hasSC && rawSC != nil {
+		if sc, ok := rawSC.(map[string]any); ok {
+			return sc, nil
 		}
+		return nil, errors.New("malformed MCP tool result: structuredContent is not an object")
 	}
-	return map[string]any{}
+	arr, _ := resObj["content"].([]any)
+	for _, it := range arr {
+		m, _ := it.(map[string]any)
+		txt, _ := m["text"].(string)
+		if strings.TrimSpace(txt) == "" {
+			continue
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(txt), &parsed); err != nil {
+			return nil, fmt.Errorf("malformed MCP tool result JSON: %w", err)
+		}
+		return parsed, nil
+	}
+	return nil, errors.New("malformed MCP tool result: missing structuredContent or JSON text")
 }

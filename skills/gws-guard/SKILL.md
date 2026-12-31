@@ -10,8 +10,7 @@ Use `gws-guard` to search/read Gmail, extract safe attachments, create plain-tex
 ## Commands
 
 ```bash
-# Health & accounts
-gws-guard doctor --json
+# Accounts & daemon connectivity (socket-backed; safe in token-free containers)
 gws-guard gmail accounts list --json
 gws-guard calendar accounts list --json
 

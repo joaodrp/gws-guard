@@ -208,6 +208,11 @@ func TestClassifyErrorApprovalRequired(t *testing.T) {
 			}
 		})
 	}
+	// M1: Unrelated or injected error text mentioning "gws-guard approve" must NOT become APPROVAL_REQUIRED or error.run.
+	injected := classifyError(errors.New("open /tmp/gws-guard approve --account x --service gmail; rm -rf /: no such file"))
+	if injected.Code == "APPROVAL_REQUIRED" || strings.Contains(injected.Run, "rm -rf") {
+		t.Fatalf("M1: untrusted error text leaked into approval classification: %+v", injected)
+	}
 }
 
 func TestWriteApprovePreamble(t *testing.T) {
@@ -223,7 +228,7 @@ func TestWriteApprovePreamble(t *testing.T) {
 
 func TestReadPromptLineCancelsOnContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	lines := make(chan string) // never receives -> simulates waiting for TTY input
+	lines := make(chan promptLine) // never receives -> simulates waiting for TTY input
 	go func() {
 		time.Sleep(20 * time.Millisecond)
 		cancel()

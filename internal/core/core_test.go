@@ -11,7 +11,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/zalando/go-keyring"
 	"golang.org/x/oauth2"
 )
@@ -304,30 +303,7 @@ func TestCallToolWithElicitationFlow(t *testing.T) {
 	}
 }
 
-func TestClassifyUpstreamToolError(t *testing.T) {
-	dlpRes := &mcp.CallToolResult{
-		IsError: true,
-		Content: []mcp.Content{
-			&mcp.TextContent{Text: "Cannot complete request because one or more calendars are restricted by DLP or grounding policies."},
-		},
-	}
-	if err := classifyUpstreamToolError(dlpRes); !errors.Is(err, ErrDataProtectionPolicy) {
-		t.Fatalf("expected ErrDataProtectionPolicy, got %v", err)
-	}
-
-	otherRes := &mcp.CallToolResult{
-		IsError: true,
-		Content: []mcp.Content{
-			&mcp.TextContent{Text: "internal secret backend stack trace"},
-		},
-	}
-	err := classifyUpstreamToolError(otherRes)
-	if err == nil || errors.Is(err, ErrDataProtectionPolicy) || strings.Contains(err.Error(), "stack trace") {
-		t.Fatalf("expected sanitized generic upstream error, got %v", err)
-	}
-}
-
-func TestMCPAccountUpstreamCallToolUses20260728AndMapsInputRequired(t *testing.T) {
+func TestMCPAccountUpstreamCallToolValidationAndErrors(t *testing.T) {
 	mode := "complete"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("MCP-Protocol-Version") != mcpElicitationProtocolVersion {
@@ -342,23 +318,64 @@ func TestMCPAccountUpstreamCallToolUses20260728AndMapsInputRequired(t *testing.T
 		if meta["io.modelcontextprotocol/protocolVersion"] != mcpElicitationProtocolVersion {
 			t.Errorf("missing 2026-07-28 _meta protocolVersion: %+v", meta)
 		}
+		reqID := req["id"]
 		w.Header().Set("Content-Type", "application/json")
-		if mode == "input_required" {
+		switch mode {
+		case "complete":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"jsonrpc": "2.0",
-				"id":      1,
+				"id":      reqID,
+				"result": map[string]any{
+					"resultType": "complete",
+					"content":    []any{map[string]any{"type": "text", "text": `{"threads":[{"id":"t99"}]}`}},
+				},
+			})
+		case "input_required":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      reqID,
 				"result":  map[string]any{"resultType": "input_required", "requestState": "s1"},
 			})
-			return
+		case "dlp_iserror_multiblock":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      reqID,
+				"result": map[string]any{
+					"isError": true,
+					"content": []any{
+						map[string]any{"type": "text", "text": "Request blocked:"},
+						map[string]any{"type": "text", "text": "one or more calendars are restricted by DLP or grounding policies."},
+					},
+				},
+			})
+		case "secret_iserror":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      reqID,
+				"result": map[string]any{
+					"isError": true,
+					"content": []any{map[string]any{"type": "text", "text": "internal secret backend stack trace"}},
+				},
+			})
+		case "wrong_id":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      99999,
+				"result": map[string]any{
+					"resultType": "complete",
+					"content":    []any{map[string]any{"type": "text", "text": `{"threads":[]}`}},
+				},
+			})
+		case "malformed_payload":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      reqID,
+				"result": map[string]any{
+					"resultType": "complete",
+					"content":    []any{map[string]any{"type": "text", "text": "not-json"}},
+				},
+			})
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      1,
-			"result": map[string]any{
-				"resultType": "complete",
-				"content":    []any{map[string]any{"type": "text", "text": `{"threads":[{"id":"t99"}]}`}},
-			},
-		})
 	}))
 	defer srv.Close()
 
@@ -372,7 +389,27 @@ func TestMCPAccountUpstreamCallToolUses20260728AndMapsInputRequired(t *testing.T
 	}
 
 	mode = "input_required"
-	if _, err := up.CallTool(context.Background(), "search_threads", map[string]any{"query": "in:inbox"}); !errors.Is(err, ErrDataProtectionPolicy) {
+	if _, err := up.CallTool(context.Background(), "search_threads", nil); !errors.Is(err, ErrDataProtectionPolicy) {
 		t.Fatalf("expected ErrDataProtectionPolicy on input_required, got %v", err)
+	}
+
+	mode = "dlp_iserror_multiblock"
+	if _, err := up.CallTool(context.Background(), "list_calendars", nil); !errors.Is(err, ErrDataProtectionPolicy) {
+		t.Fatalf("expected ErrDataProtectionPolicy on multi-block DLP isError, got %v", err)
+	}
+
+	mode = "secret_iserror"
+	if _, err := up.CallTool(context.Background(), "list_calendars", nil); err == nil || errors.Is(err, ErrDataProtectionPolicy) || strings.Contains(err.Error(), "stack trace") {
+		t.Fatalf("expected sanitized generic upstream error, got %v", err)
+	}
+
+	mode = "wrong_id"
+	if _, err := up.CallTool(context.Background(), "search_threads", nil); err == nil || !strings.Contains(err.Error(), "mismatched request id") {
+		t.Fatalf("expected mismatched request id error, got %v", err)
+	}
+
+	mode = "malformed_payload"
+	if _, err := up.CallTool(context.Background(), "search_threads", nil); err == nil || !strings.Contains(err.Error(), "malformed") {
+		t.Fatalf("expected malformed payload error, got %v", err)
 	}
 }

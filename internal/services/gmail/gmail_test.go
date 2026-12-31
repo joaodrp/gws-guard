@@ -386,3 +386,33 @@ func TestGmailSearchSurfacesDataProtectionPolicy(t *testing.T) {
 		t.Fatalf("expected actionable approve error on DATA_PROTECTION_POLICY, got %v", err)
 	}
 }
+
+type dppReadErrUpstream struct{}
+
+func (dppReadErrUpstream) CallTool(_ context.Context, _, tool string, _ map[string]any) (map[string]any, error) {
+	switch tool {
+	case "list_labels":
+		return map[string]any{"labels": []any{map[string]any{"id": "INBOX", "name": "INBOX"}}}, nil
+	case "search_threads":
+		return map[string]any{"threads": []any{map[string]any{"id": "t1"}}}, nil
+	default:
+		return nil, core.ErrDataProtectionPolicy
+	}
+}
+
+func TestGmailReadsPropagateDataProtectionPolicy(t *testing.T) {
+	cfg := &core.Config{Accounts: map[string]*core.AccountConfig{"business": {Gmail: testPolicy()}}}
+	g := NewGuard(cfg, dppReadErrUpstream{}, nil, nil, core.NewRateLimiter())
+	ctx := context.Background()
+	want := "gws-guard approve --account business --service gmail"
+
+	if _, _, err := g.handleSearch(ctx, nil, SearchIn{Account: "business", Query: "in:inbox"}); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("handleSearch(get_thread DLP): expected %q, got %v", want, err)
+	}
+	if _, _, err := g.handleGetMessage(ctx, nil, GetMessageIn{Account: "business", MessageID: "m1"}); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("handleGetMessage(DLP): expected %q, got %v", want, err)
+	}
+	if _, _, err := g.handleGetThread(ctx, nil, GetThreadIn{Account: "business", ThreadID: "t1"}); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("handleGetThread(DLP): expected %q, got %v", want, err)
+	}
+}
