@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -196,11 +197,13 @@ func newConnectCmd(opts *globalOpts) *cobra.Command {
 
 func newAuthCmd(opts *globalOpts) *cobra.Command {
 	var service string
+	var clientSecretStdin bool
 	cmd := &cobra.Command{
 		Use:   "auth",
 		Short: "Authorize an account/service via OAuth2 PKCE",
 		Example: "  gws-guard auth --account personal --service gmail\n" +
-			"  gws-guard auth --account personal --service calendar",
+			"  gws-guard auth --account personal --service calendar\n" +
+			"  printf '%s' \"$SECRET\" | gws-guard auth --account personal --service gmail --client-secret-stdin",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if opts.account == "" || service == "" {
@@ -223,9 +226,9 @@ func newAuthCmd(opts *globalOpts) *cobra.Command {
 					Message:  fmt.Sprintf("account %q not found in config", opts.account),
 				}
 			}
-			store := core.NewTokenStore(cfg.DataDir)
+			store := core.NewTokenStoreWithMode(cfg.DataDir, cfg.TokenStore)
 
-			var clientID, clientSecret string
+			var clientID, clientSecretEnv string
 			var scopes []string
 			switch service {
 			case "gmail":
@@ -233,18 +236,14 @@ func newAuthCmd(opts *globalOpts) *cobra.Command {
 					return fmt.Errorf("gmail is not enabled for account %q", opts.account)
 				}
 				clientID = acc.Gmail.ClientID
-				if acc.Gmail.ClientSecretEnv != "" {
-					clientSecret = os.Getenv(acc.Gmail.ClientSecretEnv)
-				}
+				clientSecretEnv = acc.Gmail.ClientSecretEnv
 				scopes = gmail.RequiredScopes(acc.Gmail)
 			case "calendar":
 				if acc.Calendar == nil || !acc.Calendar.Enabled {
 					return fmt.Errorf("calendar is not enabled for account %q", opts.account)
 				}
 				clientID = acc.Calendar.ClientID
-				if acc.Calendar.ClientSecretEnv != "" {
-					clientSecret = os.Getenv(acc.Calendar.ClientSecretEnv)
-				}
+				clientSecretEnv = acc.Calendar.ClientSecretEnv
 				scopes = calendar.RequiredScopes(acc.Calendar)
 			default:
 				return &cliError{
@@ -252,6 +251,20 @@ func newAuthCmd(opts *globalOpts) *cobra.Command {
 					ExitCode: exitUsage,
 					Message:  fmt.Sprintf("unsupported service %q (expected gmail or calendar)", service),
 				}
+			}
+
+			var clientSecret string
+			if clientSecretStdin {
+				b, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), 8*1024))
+				if err != nil {
+					return err
+				}
+				clientSecret = strings.TrimSpace(string(b))
+				if err := store.SaveClientSecret(opts.account, service, clientSecret); err != nil {
+					return &cliError{Code: "AUTH_FAILED", ExitCode: exitAuth, Message: err.Error()}
+				}
+			} else {
+				clientSecret = store.ResolveClientSecret(opts.account, service, clientSecretEnv)
 			}
 
 			st, err := core.RunPKCEAuthFlow(cmd.Context(), store, opts.account, service, clientID, clientSecret, scopes, nil)
@@ -270,6 +283,7 @@ func newAuthCmd(opts *globalOpts) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&service, "service", "", "Service to authorize: gmail or calendar")
+	cmd.Flags().BoolVar(&clientSecretStdin, "client-secret-stdin", false, "Read OAuth client secret from stdin and store it in the OS keychain")
 	return cmd
 }
 
@@ -285,7 +299,7 @@ func newDoctorCmd(opts *globalOpts) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			store := core.NewTokenStore(cfg.DataDir)
+			store := core.NewTokenStoreWithMode(cfg.DataDir, cfg.TokenStore)
 			type checkResult struct {
 				Account string   `json:"account"`
 				Service string   `json:"service"`
@@ -408,7 +422,7 @@ func buildServer(ctx context.Context, cfg *core.Config) (*mcp.Server, error) {
 }
 
 func buildGuards(ctx context.Context, cfg *core.Config, audit *core.AuditLogger) ([]core.ServiceGuard, error) {
-	store := core.NewTokenStore(cfg.DataDir)
+	store := core.NewTokenStoreWithMode(cfg.DataDir, cfg.TokenStore)
 	limiter := core.NewRateLimiter()
 
 	gmailUpstreams := &routerUpstream{byAccount: make(map[string]*core.MCPAccountUpstream)}
@@ -419,7 +433,7 @@ func buildGuards(ctx context.Context, cfg *core.Config, audit *core.AuditLogger)
 			req := gmail.RequiredScopes(acc.Gmail)
 			oauthCfg := &oauth2.Config{
 				ClientID:     acc.Gmail.ClientID,
-				ClientSecret: os.Getenv(acc.Gmail.ClientSecretEnv),
+				ClientSecret: store.ResolveClientSecret(name, "gmail", acc.Gmail.ClientSecretEnv),
 				Endpoint:     google.Endpoint,
 				Scopes:       req,
 			}
@@ -441,7 +455,7 @@ func buildGuards(ctx context.Context, cfg *core.Config, audit *core.AuditLogger)
 			req := calendar.RequiredScopes(acc.Calendar)
 			oauthCfg := &oauth2.Config{
 				ClientID:     acc.Calendar.ClientID,
-				ClientSecret: os.Getenv(acc.Calendar.ClientSecretEnv),
+				ClientSecret: store.ResolveClientSecret(name, "calendar", acc.Calendar.ClientSecretEnv),
 				Endpoint:     google.Endpoint,
 				Scopes:       req,
 			}

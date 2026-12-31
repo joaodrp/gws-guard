@@ -15,6 +15,7 @@ type Config struct {
 	DataDir      string                    `toml:"data_dir"`
 	AuditLogPath string                    `toml:"audit_log_path"`
 	SocketPath   string                    `toml:"socket_path"`
+	TokenStore   string                    `toml:"token_store"` // "auto" (default), "keyring", or "file"
 	Accounts     map[string]*AccountConfig `toml:"accounts"`
 }
 
@@ -108,6 +109,14 @@ func (c *Config) applyDefaultsAndValidate() error {
 		c.SocketPath = filepath.Join(c.DataDir, "gws-guard.sock")
 	} else {
 		c.SocketPath = expandHome(c.SocketPath, home)
+	}
+	if c.TokenStore == "" {
+		c.TokenStore = "auto"
+	}
+	switch c.TokenStore {
+	case "auto", "keyring", "file":
+	default:
+		return fmt.Errorf("invalid token_store %q (expected auto, keyring, or file)", c.TokenStore)
 	}
 	if len(c.Accounts) == 0 {
 		return errors.New("config must define at least one [accounts.<name>] entry")
