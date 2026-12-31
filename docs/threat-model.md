@@ -4,7 +4,7 @@ This document states what `gws-guard` protects against, what it assumes, and wha
 
 ## Security goals
 
-1. **Prevent unauthorized account mutations.** An AI agent -- even one fully hijacked by prompt injection -- must not be able to send email, delete/trash messages, modify Gmail filters/forwarding, or delete Google Calendar events.
+1. **Prevent unauthorized account mutations.** An AI agent, even one fully hijacked by prompt injection, must not be able to send email, delete/trash messages, modify Gmail filters/forwarding, or delete Google Calendar events.
 2. **Keep high-value auth material out of LLM context.** 2FA/OTP codes, password-reset links, magic sign-in URLs, account recovery codes, security alerts, drafts, and user-tagged `No-LLM` mail must never reach the model.
 3. **Isolate OAuth credentials from agent processes.** Agents (host tools or containers) must never have filesystem or environment access to OAuth refresh tokens or client secrets.
 4. **Minimize prompt-injection and secret-leakage surface.** Hidden HTML, invisible Unicode smuggling, tokenized URLs, and common secrets (API keys, JWTs, payment cards, IBANs) must be stripped or masked before reaching the model.

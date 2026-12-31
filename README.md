@@ -60,7 +60,7 @@ Anything `gws-guard` cannot make safe is excluded on purpose.
 | Read safe attachments (PDF, TXT, CSV, JSON, MD, DOCX, XLSX) | ✅ | Parent re-checked first; in-memory extraction + quarantine; `<= 10 MiB` |
 | Read image attachments (PNG, JPEG) | ⚙️ | Off by default (`allow_image_attachments = false`); sniffed, bounded, re-encoded to PNG when enabled |
 | Create plain-text Gmail drafts | ✅ | `gmail.drafts.create` only; no recipients on new drafts; reply recipient derived server-side; sensitive text refused |
-| Send, delete, trash, or edit Gmail filters | ❌ | Excluded from OAuth scopes -- refused by Google's API |
+| Send, delete, trash, or edit Gmail filters | ❌ | Excluded from OAuth scopes; refused by Google's API |
 | Read 2FA/OTP, password resets, magic links, `No-LLM`, drafts | ❌ | Deterministic quarantine (EN + PT) -> indistinguishable `not found` |
 | List & read allowed Google Calendars / events | ✅ | `calendar.readonly`; paginated canonical ID allowlist blocks excluded calendars even by raw ID |
 | Create or delete Calendar events | ❌ | Disabled until Google offers a non-deleting Calendar write scope |
@@ -117,7 +117,7 @@ gws-guard doctor --json
 
 ### 4. Connect your agents
 
-#### Direct stdio (default -- zero daemon, zero socket)
+#### Direct stdio (default: zero daemon, zero socket)
 
 <details>
 <summary><strong>Claude Code</strong></summary>
@@ -211,7 +211,7 @@ $ gws-guard calendar events list --account personal --from 2026-12-30T00:00:00Z 
 - **CLI exit codes:** `0` success, `1` runtime/daemon error, `2` invalid usage/flags, `3` auth/scope error, `4` not found or quarantined, `130`/`143` interrupted (`SIGINT`/`SIGTERM`).
 - **JSON error envelope (`--json`, written to `stderr`):** `{"error":{"code":"...","exit_code":4,"message":"...","run":"...","retryable":false}}`.
 - **Global flags & env:** `--account` (`GWS_GUARD_ACCOUNT`; auto-selected when one account exists), `--socket` (`GWS_GUARD_SOCKET`), `--config` (`GWS_GUARD_CONFIG`), `--json`, `--timeout` (default `30s`).
-- **Audit log:** Metadata-only JSONL (`audit.jsonl`: timestamp, service, account, tool, outcome, peer UID -- never email bodies, subjects, or tokens).
+- **Audit log:** Metadata-only JSONL (`audit.jsonl`: timestamp, service, account, tool, outcome, peer UID; never email bodies, subjects, or tokens).
 
 ## CLI surface
 
