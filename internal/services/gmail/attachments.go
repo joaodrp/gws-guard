@@ -114,24 +114,29 @@ func isCompatibleMIME(kind, mt string) bool {
 }
 
 // ProcessAttachment extracts and sanitizes attachment content in memory.
-// For documents, runs Layer 1 quarantine + Layer 2 sanitization on extracted text.
+// For documents, runs Layer 1 quarantine (including optional extraPhrases) on the
+// full extracted text before Layer 2 sanitization and truncation.
 // For images (only when explicitly enabled), sniffs magic bytes, decodes, bounds dimensions, and re-encodes as PNG.
-func ProcessAttachment(ctx context.Context, filename, mimeType string, raw []byte, allowImages bool) (*AttachmentContent, QuarantineDecision, error) {
+func ProcessAttachment(ctx context.Context, filename, mimeType string, raw []byte, allowImages bool, extraPhrases ...string) (*AttachmentContent, QuarantineDecision, error) {
 	release, err := AcquireExtractSlot(ctx)
 	if err != nil {
 		return nil, QuarantineDecision{}, err
 	}
 	defer release()
-	return processAttachmentLocked(ctx, filename, mimeType, raw, allowImages)
+	return processAttachmentLocked(ctx, filename, mimeType, raw, allowImages, extraPhrases...)
 }
 
-func processAttachmentLocked(ctx context.Context, filename, mimeType string, raw []byte, allowImages bool) (*AttachmentContent, QuarantineDecision, error) {
+func processAttachmentLocked(ctx context.Context, filename, mimeType string, raw []byte, allowImages bool, extraPhrases ...string) (*AttachmentContent, QuarantineDecision, error) {
 	kind, ok := IsAllowedAttachment(filename, mimeType, allowImages)
 	if !ok {
 		return nil, QuarantineDecision{}, fmt.Errorf("attachment type not allowed: %s (%s)", filename, mimeType)
 	}
-	if qd := ClassifyText(filename); qd.Quarantined {
+	normFilename := normalizeForQuarantine(filename)
+	if qd := classifyTextNormalized(normFilename); qd.Quarantined {
 		return nil, qd, nil
+	}
+	if matchesExtraPhrasesNormalized(normFilename, extraPhrases) {
+		return nil, QuarantineDecision{Quarantined: true, Reason: "custom_phrase"}, nil
 	}
 
 	if kind == "image" {
@@ -171,9 +176,13 @@ func processAttachmentLocked(ctx context.Context, filename, mimeType string, raw
 		return nil, QuarantineDecision{}, err
 	}
 
-	// Run Layer 1 quarantine on extracted attachment text (catches backup-code PDFs!).
-	if qd := ClassifyText(extracted); qd.Quarantined {
+	// Run Layer 1 quarantine on full extracted text BEFORE sanitization and 64 KiB truncation.
+	normExtracted := normalizeForQuarantine(extracted)
+	if qd := classifyTextNormalized(normExtracted); qd.Quarantined {
 		return nil, qd, nil
+	}
+	if matchesExtraPhrasesNormalized(normExtracted, extraPhrases) {
+		return nil, QuarantineDecision{Quarantined: true, Reason: "custom_phrase"}, nil
 	}
 	if hasAuthURLInText(extracted) {
 		return nil, QuarantineDecision{Quarantined: true, Reason: "auth_url"}, nil

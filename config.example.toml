@@ -24,6 +24,7 @@ exclude_label = "No-LLM"
 blocked_domains = ["yourbank.example"]
 blocked_senders = []
 allowed_domains = []
+extra_quarantine_phrases = []
 max_search_results = 20
 search_rate_per_minute = 20
 draft_rate_per_minute = 6

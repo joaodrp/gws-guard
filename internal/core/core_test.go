@@ -526,4 +526,10 @@ func TestLoadConfigStrictKeysAndValidation(t *testing.T) {
 	if _, err := LoadConfig(p3); err == nil {
 		t.Fatal("expected account name with '..' to be rejected")
 	}
+	// Blank entry in extra_quarantine_phrases rejected.
+	p4 := filepath.Join(dir, "blankphrase.toml")
+	_ = os.WriteFile(p4, []byte("[accounts.personal.gmail]\nenabled = true\nclient_id = \"cid\"\nextra_quarantine_phrases = [\"  \"]\n"), 0o600)
+	if _, err := LoadConfig(p4); err == nil || !strings.Contains(err.Error(), "extra_quarantine_phrases") {
+		t.Fatalf("expected blank extra_quarantine_phrases error, got %v", err)
+	}
 }

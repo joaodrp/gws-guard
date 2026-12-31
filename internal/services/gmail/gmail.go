@@ -268,7 +268,7 @@ func (g *Guard) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in Sea
 		g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_search", Outcome: "rate_limited"})
 		return nil, SearchOut{}, errors.New("search rate limit exceeded; try again shortly")
 	}
-	if IsBlockedSearchQuery(in.Query, pol.ExcludeLabel) {
+	if IsBlockedSearchQueryWithPhrases(in.Query, pol.ExcludeLabel, pol.ExtraQuarantinePhrases) {
 		g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_search", Outcome: "blocked", Reason: "blocked_query_terms"})
 		return nil, SearchOut{Messages: []SearchHit{}}, nil
 	}
@@ -505,7 +505,7 @@ func (g *Guard) handleGetAttachment(ctx context.Context, _ *mcp.CallToolRequest,
 	if err != nil {
 		return nil, AttachmentContent{}, errors.New("failed to fetch attachment")
 	}
-	processed, qd, err := processAttachmentLocked(ctx, meta.Filename, meta.MimeType, bytesData, pol.AllowImageAttachments)
+	processed, qd, err := processAttachmentLocked(ctx, meta.Filename, meta.MimeType, bytesData, pol.AllowImageAttachments, pol.ExtraQuarantinePhrases...)
 	if err != nil {
 		return nil, AttachmentContent{}, err
 	}
@@ -535,6 +535,10 @@ func (g *Guard) handleCreateDraft(ctx context.Context, _ *mcp.CallToolRequest, i
 			g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_create_draft", Outcome: "blocked", Reason: "sensitive_draft_content"})
 		}
 		return nil, CreateDraftOut{}, verr
+	}
+	if matchesExtraPhrases(subject+"\n"+body, pol.ExtraQuarantinePhrases) {
+		g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_create_draft", Outcome: "blocked", Reason: "sensitive_draft_content"})
+		return nil, CreateDraftOut{}, errors.New("refusing to create draft containing sensitive/auth content")
 	}
 
 	args := map[string]any{
@@ -651,15 +655,25 @@ type parsedMessage struct {
 }
 
 func (pm parsedMessage) toInput() MessageInput {
+	var attNames []string
+	if len(pm.Attachments) > 0 {
+		attNames = make([]string, 0, len(pm.Attachments))
+		for _, a := range pm.Attachments {
+			if a.Filename != "" {
+				attNames = append(attNames, a.Filename)
+			}
+		}
+	}
 	return MessageInput{
-		ID:        pm.ID,
-		ThreadID:  pm.ThreadID,
-		From:      pm.From,
-		Subject:   pm.Subject,
-		Snippet:   pm.Snippet,
-		PlainBody: pm.PlainBody,
-		HTMLBody:  pm.HTMLBody,
-		LabelIDs:  pm.LabelIDs,
+		ID:              pm.ID,
+		ThreadID:        pm.ThreadID,
+		From:            pm.From,
+		Subject:         pm.Subject,
+		Snippet:         pm.Snippet,
+		PlainBody:       pm.PlainBody,
+		HTMLBody:        pm.HTMLBody,
+		LabelIDs:        pm.LabelIDs,
+		AttachmentNames: attNames,
 	}
 }
 
