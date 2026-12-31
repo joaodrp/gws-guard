@@ -127,6 +127,13 @@ gws-guard doctor --json
 
 On a remote/SSH machine where the browser cannot reach `127.0.0.1`, copy the redirected `http://127.0.0.1:...` URL from your browser's address bar and paste it into the waiting terminal.
 
+If Google withholds results with `DATA_PROTECTION_POLICY` (common on Google Workspace org accounts or fresh OAuth clients), run the one-time interactive [MCP form-elicitation approval](https://developers.google.com/workspace/guides/mcp-elicitation):
+
+```sh
+gws-guard approve --account personal --service gmail
+gws-guard approve --account personal --service calendar
+```
+
 ### 4. Connect your agents
 
 #### Direct stdio (default: zero daemon, zero socket)
@@ -237,6 +244,7 @@ gws-guard
 ├── daemon      Run hardened Unix-socket daemon
 ├── connect     Bridge MCP stdio to a running Unix-socket daemon
 ├── auth        Authorize an account/service via OAuth2 PKCE
+├── approve     Complete Google's one-time interactive MCP tool approvals
 ├── doctor      Verify config, tokens, client binding, and exact scopes
 ├── gmail
 │   ├── accounts list

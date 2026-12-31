@@ -2,7 +2,9 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -214,5 +216,88 @@ func TestParseOAuthCallbackURL(t *testing.T) {
 	}
 	if _, err := parseOAuthCallbackURL("http://127.0.0.1:43210/callback?state=st123", "st123"); err == nil {
 		t.Fatal("expected missing code to be rejected")
+	}
+}
+
+func TestCallToolWithElicitationFlow(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Header.Get("MCP-Protocol-Version") != mcpElicitationProtocolVersion {
+			t.Errorf("missing MCP-Protocol-Version header: %q", r.Header.Get("MCP-Protocol-Version"))
+		}
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		params := req["params"].(map[string]any)
+		if calls == 1 {
+			// Return SSE text/event-stream with input_required challenge
+			w.Header().Set("Content-Type", "text/event-stream")
+			resp := map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result": map[string]any{
+					"resultType":   "input_required",
+					"requestState": `{"elicitationId":"e1","requestBinding":"b1"}`,
+					"inputRequests": map[string]any{
+						"approval_choice": map[string]any{
+							"method": "elicitation/create",
+							"params": map[string]any{
+								"mode":    "form",
+								"message": "Read inbox threads",
+								"requestedSchema": map[string]any{
+									"properties": map[string]any{
+										"approval_choice": map[string]any{
+											"title":     "Allow gws-guard to use search_threads?",
+											"enum":      []any{"ALLOW_ONCE", "ALLOW_TOOL_ALWAYS", "DENY_ONCE"},
+											"enumNames": []any{"Allow once", "Always allow this tool", "Don't allow"},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			}
+			b, _ := json.Marshal(resp)
+			_, _ = w.Write([]byte("event: message\ndata: " + string(b) + "\n\n"))
+			return
+		}
+		// Second call must echo requestState and user's chosen approval_choice
+		if params["requestState"] != `{"elicitationId":"e1","requestBinding":"b1"}` {
+			t.Errorf("requestState not echoed verbatim: %v", params["requestState"])
+		}
+		ir := params["inputResponses"].(map[string]any)["approval_choice"].(map[string]any)
+		if ir["action"] != "accept" || ir["content"].(map[string]any)["approval_choice"] != "ALLOW_TOOL_ALWAYS" {
+			t.Errorf("unexpected inputResponses: %+v", ir)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"result": map[string]any{
+				"resultType": "complete",
+				"content":    []any{map[string]any{"type": "text", "text": `{"threads":[{"id":"t1"}]}`}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	res, prompted, err := CallToolWithElicitation(
+		context.Background(), srv.Client(), srv.URL, "0.1.0",
+		"search_threads", map[string]any{"query": "in:inbox", "pageSize": 1},
+		func(p ElicitationPrompt) (string, bool, error) {
+			if len(p.Values) != 3 || p.Values[1] != "ALLOW_TOOL_ALWAYS" || p.Labels[1] != "Always allow this tool" {
+				t.Fatalf("unexpected elicitation prompt: %+v", p)
+			}
+			return "ALLOW_TOOL_ALWAYS", true, nil
+		},
+	)
+	if err != nil || !prompted || calls != 2 {
+		t.Fatalf("elicitation flow failed: prompted=%t calls=%d err=%v res=%+v", prompted, calls, err, res)
+	}
+	if arr, _ := res["threads"].([]any); len(arr) != 1 {
+		t.Fatalf("expected 1 thread after approval, got %+v", res)
 	}
 }
