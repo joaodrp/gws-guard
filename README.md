@@ -9,18 +9,15 @@
 [![Go](https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white)](go.mod)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A security proxy in front of [Google's official Workspace MCP servers](https://developers.google.com/workspace/guides/configure-mcp-servers): give AI agents Workspace access without exposing 2FA codes, password resets, or send/delete permissions.
+Security proxy for [Google's official Workspace MCP servers](https://developers.google.com/workspace/guides/configure-mcp-servers): give AI agents Workspace access without exposing 2FA codes, password resets, or send/delete permissions.
 
 </div>
 
-> [!IMPORTANT]
-> **Not a replacement for Google's official Workspace MCP servers or CLI (`gwscli`).** `gws-guard` complements them by sitting *in front* of Google's MCP endpoints to add what Google leaves to the client: deterministic 2FA/reset quarantine, prompt-injection sanitization, per-account domain/calendar filters, and hard read/draft-only scope jails. Independent open-source project, not affiliated with Google.
-
 ## Why this exists
 
-Connecting an AI agent directly to your inbox exposes 2FA codes, password-reset links, magic sign-in URLs, bank alerts, and full send/delete permissions. A single prompt injection in a newsletter or calendar invite can hijack a raw MCP server into reading a reset link, emailing secrets out, or deleting mail.
+Google's official Workspace MCP servers and CLI (`gwscli`) give AI agents direct access to your inbox and calendar, which also exposes 2FA codes, password-reset links, magic sign-in URLs, bank alerts, and send/delete permissions. A single prompt injection in a newsletter or calendar invite can hijack an agent into reading a reset link, emailing secrets out, or deleting mail.
 
-Prompt rules ("please ignore sensitive emails") are not a security boundary. `gws-guard` enforces the boundary outside the model as a stateless proxy.
+`gws-guard` complements Google's official MCP servers by sitting in front of them as a stateless security proxy, enforcing the boundary outside the model instead of relying on prompt rules.
 
 ## Highlights
 
@@ -313,4 +310,4 @@ rm -rf ~/.config/gws-guard ~/.local/state/gws-guard
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). Independent project, not affiliated with Google.
