@@ -85,10 +85,10 @@ var (
 	}
 
 	// Auth URL path and parameter markers (inspected BEFORE URL scrubbing).
-	authURLPathRe       = regexp.MustCompile(`(?i)/(reset[-_]?password|password[-_]?reset|forgot[-_]?password|magic[-_]?link|verify[-_]?email|confirm[-_]?login|auth/callback|one[-_]?time|otp|mfa|2fa|recover)(/[^/\s]+)?`)
-	authURLSoftPathRe   = regexp.MustCompile(`(?i)/(auth|login|signin|sign-in|verify|confirm|reset|action|__/auth/action)\b`)
-	authURLParamRe      = regexp.MustCompile(`(?i)(^|[&#?])(token|code|otp|oobcode|reset|magic|magic_link_token|verify|sig|signature|auth|nonce|secret)=`)
-	rawURLScanRe        = regexp.MustCompile(`(?i)https?://[^\s<>"'\]]+`)
+	authURLPathRe     = regexp.MustCompile(`(?i)/(reset[-_]?password|password[-_]?reset|forgot[-_]?password|magic[-_]?link|verify[-_]?email|confirm[-_]?login|auth/callback|one[-_]?time|otp|mfa|2fa|recover)(/[^/\s]+)?`)
+	authURLSoftPathRe = regexp.MustCompile(`(?i)/(auth|login|signin|sign-in|verify|confirm|reset|action|__/auth/action)\b`)
+	authURLParamRe    = regexp.MustCompile(`(?i)(^|[&#?])(token|code|otp|oobcode|reset|magic|magic_link_token|verify|sig|signature|auth|nonce|secret)=`)
+	rawURLScanRe      = regexp.MustCompile(`(?i)https?://[^\s<>"'\]]+`)
 
 	// Blocked search query terms (anti-oracle defense).
 	blockedQueryPatterns = []*regexp.Regexp{

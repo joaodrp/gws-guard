@@ -10,11 +10,11 @@ import (
 )
 
 var (
-	urlRe           = regexp.MustCompile(`(?i)https?://[^\s<>"'\]]+`)
-	hiddenStyleRe   = regexp.MustCompile(`(?i)(display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(\.0+\d*)?\b|font-size\s*:\s*0(\.0+)?\s*(px|pt|em|rem|%)?\b|color\s*:\s*transparent\b)`)
-	zeroHeightRe    = regexp.MustCompile(`(?i)(?:^|;)\s*(?:max-)?height\s*:\s*0(\.0+)?\s*(px|pt|em|rem|%)?\s*(?:;|$)`)
-	overflowHideRe  = regexp.MustCompile(`(?i)(?:^|;)\s*overflow(?:-[xy])?\s*:\s*hidden\s*(?:;|$)`)
-	highEntropyRe   = regexp.MustCompile(`^[A-Za-z0-9._~-]{20,}$`)
+	urlRe          = regexp.MustCompile(`(?i)https?://[^\s<>"'\]]+`)
+	hiddenStyleRe  = regexp.MustCompile(`(?i)(display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(\.0+\d*)?\b|font-size\s*:\s*0(\.0+)?\s*(px|pt|em|rem|%)?\b|color\s*:\s*transparent\b)`)
+	zeroHeightRe   = regexp.MustCompile(`(?i)(?:^|;)\s*(?:max-)?height\s*:\s*0(\.0+)?\s*(px|pt|em|rem|%)?\s*(?:;|$)`)
+	overflowHideRe = regexp.MustCompile(`(?i)(?:^|;)\s*overflow(?:-[xy])?\s*:\s*hidden\s*(?:;|$)`)
+	highEntropyRe  = regexp.MustCompile(`^[A-Za-z0-9._~-]{20,}$`)
 	multiBlankRe   = regexp.MustCompile(`\n{3,}`)
 	multiSpaceRe   = regexp.MustCompile(`[ \t]{2,}`)
 	apiKeyPatterns = []*regexp.Regexp{
