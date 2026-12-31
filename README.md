@@ -136,7 +136,7 @@ gws-guard approve --account personal --service gmail
 gws-guard approve --account personal --service calendar
 ```
 
-2. **Org-level policy (Workspace admins):** In Google Admin Console (**Security -> API controls** AI agent user review settings), set **External data access** to **Allow** so reads run headless without prompts while `gws-guard` enforces all local filters.
+2. **Org-level policy (Workspace admins):** In Google Admin Console (**AI and agents -> Agent access controls -> Settings -> User review for external agents**), set **External data access** to **Allow** so reads (including full Calendar lists with external/subscribed calendars) run headless without prompts while `gws-guard` enforces all local filters.
 
 ### 4. Connect your agents
 
