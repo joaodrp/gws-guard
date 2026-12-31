@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -57,16 +58,23 @@ type globalOpts struct {
 }
 
 func main() {
-	sigCh := make(chan os.Signal, 1)
+	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	var caughtSig os.Signal
+	var caughtSig atomic.Value
 	go func() {
 		if s, ok := <-sigCh; ok {
-			caughtSig = s
+			caughtSig.Store(s)
 			cancel()
+		}
+		// Second signal exits immediately even if blocked in a TTY syscall.
+		if s, ok := <-sigCh; ok {
+			if s == syscall.SIGTERM {
+				os.Exit(exitSIGTERM)
+			}
+			os.Exit(exitSIGINT)
 		}
 	}()
 
@@ -75,8 +83,8 @@ func main() {
 	root.SetContext(ctx)
 
 	err := root.Execute()
-	if caughtSig != nil {
-		if caughtSig == syscall.SIGTERM {
+	if s, ok := caughtSig.Load().(os.Signal); ok && s != nil {
+		if s == syscall.SIGTERM {
 			os.Exit(exitSIGTERM)
 		}
 		os.Exit(exitSIGINT)
@@ -324,8 +332,11 @@ func newApproveCmd(opts *globalOpts) *cobra.Command {
 			if !ok {
 				return &cliError{Code: "NOT_FOUND", ExitCode: exitNotFound, Message: fmt.Sprintf("account %q not found in config", opts.account)}
 			}
+			ctx, cancel := withTimeout(cmd.Context(), &globalOpts{timeout: 5 * time.Minute})
+			defer cancel()
+
 			store := core.NewTokenStoreWithMode(cfg.DataDir, cfg.TokenStore)
-			scanner := bufio.NewScanner(inFile)
+			lines := startLineReader(inFile)
 			promptFn := func(p core.ElicitationPrompt) (string, bool, error) {
 				errW := cmd.ErrOrStderr()
 				fmt.Fprintf(errW, "\n--- Google Workspace MCP Approval (%s/%s: %s) ---\n", opts.account, service, p.Tool)
@@ -340,10 +351,15 @@ func newApproveCmd(opts *globalOpts) *cobra.Command {
 				}
 				for {
 					fmt.Fprintf(errW, "Select 1-%d (or 'q' to decline): ", len(p.Values))
-					if !scanner.Scan() {
+					line, ok, rerr := readPromptLine(ctx, lines)
+					if rerr != nil {
+						fmt.Fprintln(errW)
+						return "", false, rerr
+					}
+					if !ok {
 						return "", false, nil
 					}
-					ans := strings.TrimSpace(scanner.Text())
+					ans := strings.TrimSpace(line)
 					if ans == "" || strings.EqualFold(ans, "q") {
 						return "", false, nil
 					}
@@ -354,9 +370,6 @@ func newApproveCmd(opts *globalOpts) *cobra.Command {
 					fmt.Fprintf(errW, "Invalid choice %q.\n", ans)
 				}
 			}
-
-			ctx, cancel := withTimeout(cmd.Context(), &globalOpts{timeout: 5 * time.Minute})
-			defer cancel()
 
 			writeApprovePreamble(cmd.ErrOrStderr(), opts.account, service)
 
@@ -712,6 +725,27 @@ func writeJSON(w interface{ Write([]byte) (int, error) }, v any) error {
 	}
 	_, err = fmt.Fprintln(w, string(b))
 	return err
+}
+
+func startLineReader(r io.Reader) <-chan string {
+	ch := make(chan string, 1)
+	go func() {
+		defer close(ch)
+		sc := bufio.NewScanner(r)
+		for sc.Scan() {
+			ch <- sc.Text()
+		}
+	}()
+	return ch
+}
+
+func readPromptLine(ctx context.Context, lines <-chan string) (string, bool, error) {
+	select {
+	case <-ctx.Done():
+		return "", false, ctx.Err()
+	case line, ok := <-lines:
+		return line, ok, nil
+	}
 }
 
 func writeApprovePreamble(w io.Writer, account, service string) {

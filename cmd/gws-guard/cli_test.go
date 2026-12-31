@@ -220,3 +220,25 @@ func TestWriteApprovePreamble(t *testing.T) {
 		}
 	}
 }
+
+func TestReadPromptLineCancelsOnContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	lines := make(chan string) // never receives -> simulates waiting for TTY input
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+	}()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := readPromptLine(ctx, lines)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("readPromptLine did not unblock on context cancellation")
+	}
+}
