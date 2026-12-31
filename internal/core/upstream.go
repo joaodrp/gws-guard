@@ -193,7 +193,7 @@ func (u *MCPAccountUpstream) CallTool(ctx context.Context, tool string, args map
 		return nil, err
 	}
 	if res.IsError {
-		return nil, errors.New("upstream MCP tool returned error")
+		return nil, classifyUpstreamToolError(res)
 	}
 	if m, ok := res.StructuredContent.(map[string]any); ok {
 		return m, nil
@@ -208,6 +208,25 @@ func (u *MCPAccountUpstream) CallTool(ctx context.Context, tool string, args map
 		}
 	}
 	return map[string]any{}, nil
+}
+
+// ErrDataProtectionPolicy indicates Google's Workspace MCP server blocked a
+// tool call due to DLP, grounding, or user-review approval policy.
+var ErrDataProtectionPolicy = errors.New("upstream MCP blocked by data protection or grounding policy")
+
+func classifyUpstreamToolError(res *mcp.CallToolResult) error {
+	for _, c := range res.Content {
+		if tc, ok := c.(*mcp.TextContent); ok {
+			low := strings.ToLower(tc.Text)
+			if strings.Contains(low, "dlp") ||
+				strings.Contains(low, "grounding policies") ||
+				strings.Contains(low, "data_protection_policy") ||
+				strings.Contains(low, "missingrequiredclientcapability") {
+				return ErrDataProtectionPolicy
+			}
+		}
+	}
+	return errors.New("upstream MCP tool returned error")
 }
 
 // FetchGmailAttachment retrieves attachment bytes via the single allowlisted GET endpoint.

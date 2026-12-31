@@ -127,12 +127,16 @@ gws-guard doctor --json
 
 On a remote/SSH machine where the browser cannot reach `127.0.0.1`, copy the redirected `http://127.0.0.1:...` URL from your browser's address bar and paste it into the waiting terminal.
 
-If Google withholds results with `DATA_PROTECTION_POLICY` (common on Google Workspace org accounts or fresh OAuth clients), run the one-time interactive [MCP form-elicitation approval](https://developers.google.com/workspace/guides/mcp-elicitation):
+If Google withholds results with `DATA_PROTECTION_POLICY` or a DLP/grounding error (default on Google Workspace org accounts for external-sender mail/events; personal `@gmail.com` accounts don't need this), you have two options:
+
+1. **Per-app approval (works for any user):** Run the one-time interactive [MCP form-elicitation approval](https://developers.google.com/workspace/guides/mcp-elicitation) and pick **Always allow this tool** (`ALLOW_TOOL_ALWAYS`, valid 90 days; manage at [studio.workspace.google.com/settings](https://studio.workspace.google.com/settings)):
 
 ```sh
 gws-guard approve --account personal --service gmail
 gws-guard approve --account personal --service calendar
 ```
+
+2. **Org-level policy (Workspace admins):** In Google Admin Console (**Security -> API controls** AI agent user review settings), set **External data access** to **Allow** so reads run headless without prompts while `gws-guard` enforces all local filters.
 
 ### 4. Connect your agents
 
@@ -231,7 +235,7 @@ $ gws-guard calendar events list --account personal --from 2026-12-30T00:00:00Z 
 - **MCP tools exposed:**
   - Gmail: `gmail_list_accounts`, `gmail_list_labels`, `gmail_search`, `gmail_get_message`, `gmail_get_thread`, `gmail_get_attachment`, `gmail_create_draft`
   - Calendar: `calendar_list_accounts`, `calendar_list_calendars`, `calendar_list_events`, `calendar_get_event`, `calendar_suggest_time`
-- **CLI exit codes:** `0` success, `1` runtime/daemon error, `2` invalid usage/flags, `3` auth/scope error, `4` not found or quarantined, `130`/`143` interrupted (`SIGINT`/`SIGTERM`).
+- **CLI exit codes:** `0` success, `1` runtime/daemon error, `2` invalid usage/flags, `3` auth, scope, or Workspace MCP approval required (`APPROVAL_REQUIRED` includes the exact `gws-guard approve` command in `run`), `4` not found or quarantined, `130`/`143` interrupted (`SIGINT`/`SIGTERM`).
 - **JSON error envelope (`--json`, written to `stderr`):** `{"error":{"code":"...","exit_code":4,"message":"...","run":"...","retryable":false}}`.
 - **Global flags & env:** `--account` (`GWS_GUARD_ACCOUNT`; auto-selected when one account exists), `--socket` (`GWS_GUARD_SOCKET`), `--config` (`GWS_GUARD_CONFIG`), `--json`, `--timeout` (default `30s`).
 - **Audit log:** Metadata-only JSONL (`audit.jsonl`: timestamp, service, account, tool, outcome, peer UID; never email bodies, subjects, or tokens).

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/zalando/go-keyring"
 	"golang.org/x/oauth2"
 )
@@ -299,5 +301,28 @@ func TestCallToolWithElicitationFlow(t *testing.T) {
 	}
 	if arr, _ := res["threads"].([]any); len(arr) != 1 {
 		t.Fatalf("expected 1 thread after approval, got %+v", res)
+	}
+}
+
+func TestClassifyUpstreamToolError(t *testing.T) {
+	dlpRes := &mcp.CallToolResult{
+		IsError: true,
+		Content: []mcp.Content{
+			&mcp.TextContent{Text: "Cannot complete request because one or more calendars are restricted by DLP or grounding policies."},
+		},
+	}
+	if err := classifyUpstreamToolError(dlpRes); !errors.Is(err, ErrDataProtectionPolicy) {
+		t.Fatalf("expected ErrDataProtectionPolicy, got %v", err)
+	}
+
+	otherRes := &mcp.CallToolResult{
+		IsError: true,
+		Content: []mcp.Content{
+			&mcp.TextContent{Text: "internal secret backend stack trace"},
+		},
+	}
+	err := classifyUpstreamToolError(otherRes)
+	if err == nil || errors.Is(err, ErrDataProtectionPolicy) || strings.Contains(err.Error(), "stack trace") {
+		t.Fatalf("expected sanitized generic upstream error, got %v", err)
 	}
 }

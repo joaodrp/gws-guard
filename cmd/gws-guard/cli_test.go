@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -179,5 +180,43 @@ func TestReadClientSecretPiped(t *testing.T) {
 	}
 	if errBuf.Len() != 0 {
 		t.Fatalf("expected no prompt on non-TTY stdin, got %q", errBuf.String())
+	}
+}
+
+func TestClassifyErrorApprovalRequired(t *testing.T) {
+	cases := []struct {
+		name    string
+		errText string
+		wantRun string
+	}{
+		{
+			name:    "gmail DATA_PROTECTION_POLICY",
+			errText: "Google Workspace MCP withheld results (DATA_PROTECTION_POLICY); run: gws-guard approve --account business --service gmail",
+			wantRun: "gws-guard approve --account business --service gmail",
+		},
+		{
+			name:    "calendar DLP/approval required",
+			errText: "Google Workspace MCP blocked Calendar access (DLP/approval required); run: gws-guard approve --account business --service calendar",
+			wantRun: "gws-guard approve --account business --service calendar",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ce := classifyError(errors.New(tc.errText))
+			if ce.Code != "APPROVAL_REQUIRED" || ce.ExitCode != exitAuth || ce.Run != tc.wantRun {
+				t.Fatalf("got %+v, want Code=APPROVAL_REQUIRED ExitCode=%d Run=%q", ce, exitAuth, tc.wantRun)
+			}
+		})
+	}
+}
+
+func TestWriteApprovePreamble(t *testing.T) {
+	var buf bytes.Buffer
+	writeApprovePreamble(&buf, "business", "gmail")
+	out := buf.String()
+	for _, want := range []string{"business/gmail", "ALLOW_TOOL_ALWAYS", "90 days", "studio.workspace.google.com/settings"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("approve preamble missing %q: %q", want, out)
+		}
 	}
 }

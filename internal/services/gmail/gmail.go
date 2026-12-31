@@ -284,6 +284,10 @@ func (g *Guard) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, in Sea
 		"pageSize": limit,
 	})
 	if err != nil {
+		if errors.Is(err, core.ErrDataProtectionPolicy) {
+			g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_search", Outcome: "blocked", Reason: "data_protection_policy"})
+			return nil, SearchOut{}, fmt.Errorf("Google Workspace MCP withheld results (DATA_PROTECTION_POLICY); run: gws-guard approve --account %s --service gmail", in.Account)
+		}
 		g.audit.Log(core.AuditEvent{Service: "gmail", Account: in.Account, Tool: "gmail_search", Outcome: "error", Reason: "upstream_failed"})
 		return nil, SearchOut{}, errors.New("upstream search failed")
 	}

@@ -2,6 +2,7 @@ package calendar
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -108,5 +109,34 @@ func TestCalendarGuardSecurityAndOfficialSchema(t *testing.T) {
 		Account: "personal", Summary: "Test", Start: "2026-12-31T10:00:00Z", End: "2026-12-31T11:00:00Z",
 	}); err == nil {
 		t.Fatal("expected calendar create_event to be explicitly disabled until non-deleting scope exists")
+	}
+}
+
+type dlpCalUpstream struct{}
+
+func (dlpCalUpstream) CallTool(_ context.Context, _, _ string, _ map[string]any) (map[string]any, error) {
+	return nil, errors.New("Cannot complete request because one or more calendars are restricted by DLP or grounding policies.")
+}
+
+func TestCalendarGuardDetectsDLPApprovalRequired(t *testing.T) {
+	cfg := &core.Config{
+		Accounts: map[string]*core.AccountConfig{
+			"business": {
+				Calendar: &core.CalendarPolicy{Enabled: true, MaxEvents: 25},
+			},
+		},
+	}
+	g := NewGuard(cfg, dlpCalUpstream{}, nil, core.NewRateLimiter())
+	ctx := context.Background()
+
+	want := "gws-guard approve --account business --service calendar"
+	if _, _, err := g.handleListCalendars(ctx, nil, AccountIn{Account: "business"}); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("list_calendars: expected %q in error, got %v", want, err)
+	}
+	if _, _, err := g.handleListEvents(ctx, nil, ListEventsIn{Account: "business", CalendarID: "primary"}); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("list_events: expected %q in error, got %v", want, err)
+	}
+	if _, _, err := g.handleGetEvent(ctx, nil, GetEventIn{Account: "business", CalendarID: "primary", EventID: "ev1"}); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("get_event: expected %q in error, got %v", want, err)
 	}
 }

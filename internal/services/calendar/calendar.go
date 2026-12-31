@@ -195,6 +195,10 @@ func (g *Guard) handleListCalendars(ctx context.Context, _ *mcp.CallToolRequest,
 	}
 	cals, err := g.resolveAllowedCalendars(ctx, in.Account, pol)
 	if err != nil {
+		if isApprovalRequiredErr(err) {
+			g.audit.Log(core.AuditEvent{Service: "calendar", Account: in.Account, Tool: "calendar_list_calendars", Outcome: "blocked", Reason: "data_protection_policy"})
+			return nil, ListCalendarsOut{}, err
+		}
 		return nil, ListCalendarsOut{}, errors.New("upstream list_calendars failed")
 	}
 	g.audit.Log(core.AuditEvent{Service: "calendar", Account: in.Account, Tool: "calendar_list_calendars", Outcome: "ok", Count: len(cals.list)})
@@ -208,6 +212,10 @@ func (g *Guard) handleListEvents(ctx context.Context, _ *mcp.CallToolRequest, in
 	}
 	calID, err := g.resolveAndCheckCalendar(ctx, in.Account, pol, in.CalendarID)
 	if err != nil {
+		if isApprovalRequiredErr(err) {
+			g.audit.Log(core.AuditEvent{Service: "calendar", Account: in.Account, Tool: "calendar_list_events", Outcome: "blocked", Reason: "data_protection_policy"})
+			return nil, ListEventsOut{}, err
+		}
 		g.audit.Log(core.AuditEvent{Service: "calendar", Account: in.Account, Tool: "calendar_list_events", Outcome: "blocked", Reason: "excluded_calendar"})
 		return nil, ListEventsOut{}, errors.New(errNotFound)
 	}
@@ -228,6 +236,10 @@ func (g *Guard) handleListEvents(ctx context.Context, _ *mcp.CallToolRequest, in
 	}
 	raw, err := g.upstream.CallTool(ctx, in.Account, "list_events", args)
 	if err != nil {
+		if isDataProtectionErr(err) {
+			g.audit.Log(core.AuditEvent{Service: "calendar", Account: in.Account, Tool: "calendar_list_events", Outcome: "blocked", Reason: "data_protection_policy"})
+			return nil, ListEventsOut{}, approvalRequiredErr(in.Account)
+		}
 		return nil, ListEventsOut{}, errors.New("upstream list_events failed")
 	}
 	arr, _ := raw["events"].([]any)
@@ -251,6 +263,10 @@ func (g *Guard) handleGetEvent(ctx context.Context, _ *mcp.CallToolRequest, in G
 	}
 	calID, err := g.resolveAndCheckCalendar(ctx, in.Account, pol, in.CalendarID)
 	if err != nil {
+		if isApprovalRequiredErr(err) {
+			g.audit.Log(core.AuditEvent{Service: "calendar", Account: in.Account, Tool: "calendar_get_event", Outcome: "blocked", Reason: "data_protection_policy"})
+			return nil, SanitizedEvent{}, err
+		}
 		return nil, SanitizedEvent{}, errors.New(errNotFound)
 	}
 	raw, err := g.upstream.CallTool(ctx, in.Account, "get_event", map[string]any{
@@ -258,6 +274,10 @@ func (g *Guard) handleGetEvent(ctx context.Context, _ *mcp.CallToolRequest, in G
 		"eventId":    in.EventID,
 	})
 	if err != nil {
+		if isDataProtectionErr(err) {
+			g.audit.Log(core.AuditEvent{Service: "calendar", Account: in.Account, Tool: "calendar_get_event", Outcome: "blocked", Reason: "data_protection_policy"})
+			return nil, SanitizedEvent{}, approvalRequiredErr(in.Account)
+		}
 		return nil, SanitizedEvent{}, errors.New(errNotFound)
 	}
 	g.audit.Log(core.AuditEvent{Service: "calendar", Account: in.Account, Tool: "calendar_get_event", Outcome: "ok"})
@@ -285,6 +305,10 @@ func (g *Guard) handleSuggestTime(ctx context.Context, _ *mcp.CallToolRequest, i
 		"durationMinutes": in.DurationMinutes,
 	})
 	if err != nil {
+		if isDataProtectionErr(err) {
+			g.audit.Log(core.AuditEvent{Service: "calendar", Account: in.Account, Tool: "calendar_suggest_time", Outcome: "blocked", Reason: "data_protection_policy"})
+			return nil, SuggestTimeOut{}, approvalRequiredErr(in.Account)
+		}
 		return nil, SuggestTimeOut{}, errors.New("upstream suggest_time failed")
 	}
 	arr, _ := raw["timeSlots"].([]any)
@@ -338,6 +362,9 @@ func (g *Guard) resolveAllowedCalendars(ctx context.Context, account string, pol
 		}
 		raw, err := g.upstream.CallTool(ctx, account, "list_calendars", args)
 		if err != nil {
+			if isDataProtectionErr(err) {
+				return cachedAllowedCals{}, approvalRequiredErr(account)
+			}
 			return cachedAllowedCals{}, err
 		}
 		arr, _ := raw["calendars"].([]any)
@@ -414,6 +441,9 @@ func (g *Guard) resolveAndCheckCalendar(ctx context.Context, account string, pol
 	}
 	cals, err := g.resolveAllowedCalendars(ctx, account, pol)
 	if err != nil {
+		if isApprovalRequiredErr(err) {
+			return "", err
+		}
 		return "", errors.New(errNotFound)
 	}
 	if calID == "primary" && cals.primaryID != "" {
@@ -436,6 +466,28 @@ func isExcludedCalendar(id, summary string, excluded []string) bool {
 		}
 	}
 	return false
+}
+
+func isDataProtectionErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, core.ErrDataProtectionPolicy) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "dlp") ||
+		strings.Contains(low, "grounding policies") ||
+		strings.Contains(low, "data_protection_policy") ||
+		strings.Contains(low, "missingrequiredclientcapability")
+}
+
+func approvalRequiredErr(account string) error {
+	return fmt.Errorf("Google Workspace MCP blocked Calendar access (DLP/approval required); run: gws-guard approve --account %s --service calendar", account)
+}
+
+func isApprovalRequiredErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "gws-guard approve --account ")
 }
 
 func sanitizeEvent(m map[string]any) SanitizedEvent {
