@@ -28,7 +28,8 @@ Each `[accounts.<name>]` block defines independent policies, OAuth clients, and 
 | `exclude_label` | `"No-LLM"` | Gmail label whose messages are hidden unconditionally |
 | `blocked_domains` | `[]` | Extra sender domains to quarantine (in addition to built-in auth/security domains) |
 | `blocked_senders` | `[]` | Specific sender email addresses to quarantine |
-| `allowed_domains` | `[]` | Strict allowlist mode: if non-empty, only mail from these domains is visible |
+| `allowed_domains` | `[]` | Strict allowlist mode: if non-empty, only mail from these domains is visible (sensitive/blocked domains remain blocked) |
+| `extra_quarantine_phrases` | `[]` | Extra case-insensitive phrases (any language) quarantined across messages (including attachment filenames), full extracted attachments, live drafts, and search queries (offline `drafts create --preview` runs built-in rules only; live `create` also applies per-account phrases) |
 | `max_search_results` | `20` | Maximum messages returned per search (1-20) |
 | `search_rate_per_minute` | `20` | Per-account search rate limit |
 | `draft_rate_per_minute` | `6` | Per-account draft creation rate limit |

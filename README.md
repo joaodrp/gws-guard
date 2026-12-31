@@ -22,7 +22,7 @@ Google's official Workspace MCP servers and CLI (`gwscli`) give AI agents direct
 ## Highlights
 
 - 🔒 **Google-enforced write ceiling:** Requests only narrow read and draft-create OAuth scopes; Google's API itself refuses `send`, `delete`, and `trash`.
-- 🛡️ **Pre-LLM quarantine:** 2FA/OTP codes, password resets, magic links, recovery codes, security alerts (EN + PT), drafts, and any mail tagged with your exclusion label (default `No-LLM`) return an indistinguishable `not found` (exit `4`).
+- 🛡️ **Pre-LLM quarantine:** 2FA/OTP codes, password resets, magic links, recovery codes, security alerts (20 languages + language-agnostic OTP layout & auth-subdomain detection), drafts, and any mail tagged with your exclusion label (default `No-LLM`) return an indistinguishable `not found` (exit `4`).
 - 🧱 **Jailed HTTP transport:** Outbound requests are pinned to Google's official MCP and attachment endpoints; redirects and arbitrary URLs fail closed.
 - 🤖 **Dual frontend (MCP + CLI):** Run standard MCP (`gws-guard serve`) with zero daemon, or use the scriptable CLI and [SKILL.md](skills/gws-guard/SKILL.md) to avoid loading MCP tool schemas into context.
 - 👥 **Multi-account policies & isolation:** Per-account domain/sender blocklists, strict domain allowlists, calendar exclusions, and rate limits, with optional `daemon` mode (Unix socket) so bash-enabled agents and containers never touch your OAuth token files.
@@ -41,7 +41,7 @@ Anything `gws-guard` cannot make safe is excluded on purpose.
 | Read image attachments (PNG, JPEG) | ⚙️ Opt-in | Off by default (`allow_image_attachments = false`); magic-byte verified, dimension-capped, and re-encoded to PNG when enabled |
 | Create plain-text drafts | ✅ Allowed | `gmail.drafts.create` only; no recipients on new drafts; reply recipient derived server-side; sensitive text refused |
 | Send, delete, trash, or edit filters | ❌ Blocked | Excluded from OAuth scopes; refused by Google's API |
-| Read 2FA/OTP, password resets, magic links, drafts, or excluded-label mail | ❌ Blocked | Deterministic quarantine (EN + PT) + configurable Gmail `exclude_label` (default `No-LLM`) -> indistinguishable `not found` |
+| Read 2FA/OTP, password resets, magic links, drafts, or excluded-label mail | ❌ Blocked | Deterministic quarantine (20 languages + structural OTP & auth-subdomain detection) + configurable `exclude_label` (default `No-LLM`) & `extra_quarantine_phrases` -> indistinguishable `not found` |
 
 ### Google Calendar
 

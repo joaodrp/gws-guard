@@ -29,21 +29,22 @@ type AccountConfig struct {
 
 // GmailPolicy controls read/draft/attachment/quarantine rules for one Gmail account.
 type GmailPolicy struct {
-	Enabled               bool     `toml:"enabled"`
-	Endpoint              string   `toml:"endpoint"`
-	ClientID              string   `toml:"client_id"`
-	ClientSecretEnv       string   `toml:"client_secret_env"`
-	AllowDrafts           bool     `toml:"allow_drafts"`
-	AllowAttachments      bool     `toml:"allow_attachments"`
-	AllowImageAttachments bool     `toml:"allow_image_attachments"`
-	MaxAttachmentBytes    int64    `toml:"max_attachment_bytes"`
-	ExcludeLabel          string   `toml:"exclude_label"`
-	BlockedSenders        []string `toml:"blocked_senders"`
-	BlockedDomains        []string `toml:"blocked_domains"`
-	AllowedDomains        []string `toml:"allowed_domains"`
-	MaxSearchResults      int      `toml:"max_search_results"`
-	SearchRatePerMinute   float64  `toml:"search_rate_per_minute"`
-	DraftRatePerMinute    float64  `toml:"draft_rate_per_minute"`
+	Enabled                bool     `toml:"enabled"`
+	Endpoint               string   `toml:"endpoint"`
+	ClientID               string   `toml:"client_id"`
+	ClientSecretEnv        string   `toml:"client_secret_env"`
+	AllowDrafts            bool     `toml:"allow_drafts"`
+	AllowAttachments       bool     `toml:"allow_attachments"`
+	AllowImageAttachments  bool     `toml:"allow_image_attachments"`
+	MaxAttachmentBytes     int64    `toml:"max_attachment_bytes"`
+	ExcludeLabel           string   `toml:"exclude_label"`
+	BlockedSenders         []string `toml:"blocked_senders"`
+	BlockedDomains         []string `toml:"blocked_domains"`
+	AllowedDomains         []string `toml:"allowed_domains"`
+	ExtraQuarantinePhrases []string `toml:"extra_quarantine_phrases"`
+	MaxSearchResults       int      `toml:"max_search_results"`
+	SearchRatePerMinute    float64  `toml:"search_rate_per_minute"`
+	DraftRatePerMinute     float64  `toml:"draft_rate_per_minute"`
 }
 
 // CalendarPolicy controls read/write rules for one Google Calendar account.
@@ -162,6 +163,13 @@ func (c *Config) applyDefaultsAndValidate() error {
 			}
 			if g.DraftRatePerMinute <= 0 {
 				g.DraftRatePerMinute = 6
+			}
+			for i, p := range g.ExtraQuarantinePhrases {
+				trimmed := strings.TrimSpace(p)
+				if trimmed == "" {
+					return fmt.Errorf("account %q gmail.extra_quarantine_phrases[%d] must not be blank", name, i)
+				}
+				g.ExtraQuarantinePhrases[i] = trimmed
 			}
 		}
 		if acc.Calendar != nil && acc.Calendar.Enabled {
