@@ -435,8 +435,9 @@ func (g *Guard) handleGetAttachment(ctx context.Context, _ *mcp.CallToolRequest,
 	}
 	var meta *AttachmentMeta
 	for i := range pm.Attachments {
-		if pm.Attachments[i].AttachmentID == in.AttachmentID {
-			meta = &pm.Attachments[i]
+		a := &pm.Attachments[i]
+		if a.AttachmentID == in.AttachmentID || (a.UpstreamID != "" && a.UpstreamID == in.AttachmentID) || strings.EqualFold(a.Filename, in.AttachmentID) {
+			meta = a
 			break
 		}
 	}
@@ -451,7 +452,11 @@ func (g *Guard) handleGetAttachment(ctx context.Context, _ *mcp.CallToolRequest,
 		return nil, AttachmentContent{}, errors.New("attachment file type is not allowed")
 	}
 
-	bytesData, err := g.attFetch.FetchAttachment(ctx, in.Account, in.MessageID, in.AttachmentID, pol.MaxAttachmentBytes)
+	fetchID := meta.UpstreamID
+	if fetchID == "" {
+		fetchID = meta.AttachmentID
+	}
+	bytesData, err := g.attFetch.FetchAttachment(ctx, in.Account, in.MessageID, fetchID, pol.MaxAttachmentBytes)
 	if err != nil {
 		return nil, AttachmentContent{}, errors.New("failed to fetch attachment")
 	}
@@ -755,8 +760,16 @@ func parseMessageMap(m map[string]any, allowImages bool) (parsedMessage, bool) {
 			if f, ok := am["size"].(float64); ok {
 				sz = int64(f)
 			}
+			rawAttID := strField(am, "attachmentId", "id")
+			publicID := rawAttID
+			// Gmail rotates 400+ char ephemeral attachmentIds on every get_message call;
+			// expose a compact deterministic handle (att_1, att_2, ...) and resolve to the fresh UpstreamID on fetch.
+			if len(rawAttID) > 64 {
+				publicID = fmt.Sprintf("att_%d", len(pm.Attachments)+1)
+			}
 			pm.Attachments = append(pm.Attachments, AttachmentMeta{
-				AttachmentID: strField(am, "attachmentId", "id"),
+				AttachmentID: publicID,
+				UpstreamID:   rawAttID,
 				Filename:     core.StripInvisibleUnicode(fn),
 				MimeType:     mt,
 				Size:         sz,

@@ -25,6 +25,7 @@ import (
 // AttachmentMeta is safe metadata returned alongside a non-quarantined message.
 type AttachmentMeta struct {
 	AttachmentID string `json:"attachment_id"`
+	UpstreamID   string `json:"-"` // Fresh upstream Gmail attachmentId (ephemeral across get_message calls)
 	Filename     string `json:"filename"`
 	MimeType     string `json:"mime_type"`
 	Size         int64  `json:"size,omitempty"`

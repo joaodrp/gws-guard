@@ -329,6 +329,7 @@ func (g *Guard) resolveAllowedCalendars(ctx context.Context, account string, pol
 	ids := make(map[string]bool)
 	primaryID := ""
 	list := make([]CalendarInfo, 0)
+	var personalCands []CalendarInfo
 	pageToken := ""
 	for page := 0; page < 10; page++ {
 		args := map[string]any{}
@@ -356,18 +357,46 @@ func (g *Guard) resolveAllowedCalendars(ctx context.Context, account string, pol
 			if isPrimary, _ := m["primary"].(bool); isPrimary || id == "primary" {
 				primaryID = id
 			}
-			ids[id] = true
-			list = append(list, CalendarInfo{
+			info := CalendarInfo{
 				ID:       id,
 				Summary:  core.SanitizeText(summary),
 				TimeZone: strField(m, "timeZone"),
-			})
+			}
+			ids[id] = true
+			list = append(list, info)
+			lowID := strings.ToLower(id)
+			if strings.Contains(lowID, "@") &&
+				!strings.Contains(lowID, "@group.") &&
+				!strings.Contains(lowID, "@import.") &&
+				!strings.Contains(lowID, "@resource.") {
+				personalCands = append(personalCands, info)
+			}
 		}
 		next := strField(raw, "nextPageToken")
 		if next == "" {
 			break
 		}
 		pageToken = next
+	}
+	// Google's calendarmcp /mcp/v1self list_calendars omits "primary": true.
+	// Resolve primaryID safely against the already-filtered allowed calendar list.
+	if primaryID == "" {
+		switch len(personalCands) {
+		case 1:
+			primaryID = personalCands[0].ID
+		default:
+			if len(personalCands) > 1 {
+				if pRaw, perr := g.upstream.CallTool(ctx, account, "list_events", map[string]any{"calendarId": "primary", "pageSize": 1}); perr == nil {
+					pSummary := core.SanitizeText(strField(pRaw, "summary"))
+					for _, c := range personalCands {
+						if pSummary != "" && strings.EqualFold(c.Summary, pSummary) {
+							primaryID = c.ID
+							break
+						}
+					}
+				}
+			}
+		}
 	}
 	entry := cachedAllowedCals{ids: ids, primaryID: primaryID, list: list, expiresAt: now.Add(calCacheTTL)}
 	g.mu.Lock()
