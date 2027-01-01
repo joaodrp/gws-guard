@@ -7,6 +7,7 @@ Instructions for AI agents working in `gws-guard`.
 The Go binary (`cmd/gws-guard` + `internal/services/*`) is the source of truth for CLI commands, flags, MCP tools, and OAuth scopes. `cmd/gws-guard/drift_test.go` enforces that docs and assets stay in sync during `go test ./...` and CI:
 
 - Every `gws-guard ...` command in `README.md`, `skills/gws-guard/SKILL.md`, and `docs/assets/social-preview.html` is parsed against `newRootCmd()`.
+- The `gws-guard help` block in `README.md` (between `<!-- gws-guard-help:start -->` and `<!-- gws-guard-help:end -->`) matches the live output of `gws-guard help`.
 - Every leaf subcommand under `gmail` and `calendar` must appear in `skills/gws-guard/SKILL.md`.
 - Every OAuth scope from `RequiredScopes()` must appear in `docs/threat-model.md`, and forbidden write/delete MCP tools are asserted absent.
 - `docs/assets/social-preview.sha256` must match `docs/assets/social-preview.html`.

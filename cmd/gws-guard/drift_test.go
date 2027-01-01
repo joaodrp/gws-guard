@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -55,11 +56,22 @@ func splitShellWords(line string) []string {
 	return out
 }
 
+const (
+	readmeHelpStart = "<!-- gws-guard-help:start -->"
+	readmeHelpEnd   = "<!-- gws-guard-help:end -->"
+)
+
 // extractCLIInvocations finds all `gws-guard <subcmd>...` invocations in markdown or HTML.
 func extractCLIInvocations(content string, isHTML bool) [][]string {
 	if isHTML {
 		tagRe := regexp.MustCompile(`<[^>]+>`)
 		content = html.UnescapeString(tagRe.ReplaceAllString(content, " "))
+	}
+	// Exclude literal `gws-guard help` block (verified separately by TestReadmeHelpOutputMatchesCLI).
+	if s := strings.Index(content, readmeHelpStart); s >= 0 {
+		if e := strings.Index(content[s:], readmeHelpEnd); e >= 0 {
+			content = content[:s] + content[s+e+len(readmeHelpEnd):]
+		}
 	}
 	// Join backslash-continued lines.
 	content = strings.ReplaceAll(content, "\\\n", " ")
@@ -135,6 +147,41 @@ func TestDocsAndSocialPreviewMatchCLI(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestReadmeHelpOutputMatchesCLI(t *testing.T) {
+	t.Setenv("GWS_GUARD_CONFIG", "")
+	t.Setenv("GWS_GUARD_SOCKET", "")
+	t.Setenv("GWS_GUARD_ACCOUNT", "")
+
+	root := newRootCmd(&globalOpts{})
+	var buf bytes.Buffer
+	root.SetOut(&buf)
+	root.SetErr(&buf)
+	root.SetArgs([]string{"help"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("execute gws-guard help: %v", err)
+	}
+	want := strings.TrimSpace(buf.String())
+
+	raw, err := os.ReadFile(filepath.Join(repoRoot(t), "README.md"))
+	if err != nil {
+		t.Fatalf("read README.md: %v", err)
+	}
+	text := string(raw)
+	s := strings.Index(text, readmeHelpStart)
+	e := strings.Index(text, readmeHelpEnd)
+	if s < 0 || e < 0 || e <= s {
+		t.Fatalf("README.md is missing %s ... %s markers", readmeHelpStart, readmeHelpEnd)
+	}
+	section := strings.TrimSpace(text[s+len(readmeHelpStart) : e])
+	section = strings.TrimPrefix(section, "```text")
+	section = strings.TrimSuffix(section, "```")
+	got := strings.TrimSpace(section)
+
+	if got != want {
+		t.Fatalf("README.md gws-guard help block drifted from CLI output.\n--- README.md ---\n%s\n--- gws-guard help ---\n%s", got, want)
 	}
 }
 
