@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/joaodrp/gws-guard/internal/core"
 	"github.com/joaodrp/gws-guard/internal/services/calendar"
@@ -637,6 +638,7 @@ func newCalendarCmd(opts *globalOpts) *cobra.Command {
 		newCalendarAccountsCmd(opts),
 		newCalendarCalendarsCmd(opts),
 		newCalendarEventsCmd(opts),
+		newCalendarTimesCmd(opts),
 	)
 	return cmd
 }
@@ -872,4 +874,159 @@ func newCalendarEventsCmd(opts *globalOpts) *cobra.Command {
 
 	events.AddCommand(listCmd, getCmd)
 	return events
+}
+
+func newCalendarTimesCmd(opts *globalOpts) *cobra.Command {
+	times := &cobra.Command{
+		Use:   "times",
+		Short: "Suggest free meeting times",
+		Args:  cobra.NoArgs,
+		RunE:  func(c *cobra.Command, _ []string) error { return c.Help() },
+	}
+
+	var attendees []string
+	var from, to string
+	var duration int
+	suggestCmd := &cobra.Command{
+		Use:   "suggest",
+		Short: "Suggest free meeting times for attendees (disabled when calendars are excluded)",
+		Example: "  gws-guard calendar times suggest --attendee alice@example.com --from 2026-12-30T09:00:00Z --to 2026-12-30T17:00:00Z --duration 30\n" +
+			"  gws-guard calendar times suggest --attendee alice@example.com --from 2026-12-30T09:00:00Z --to 2026-12-30T17:00:00Z --json",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cleaned := make([]string, 0, len(attendees))
+			for _, a := range attendees {
+				if trimmed := strings.TrimSpace(a); trimmed != "" {
+					cleaned = append(cleaned, trimmed)
+				}
+			}
+			if len(cleaned) == 0 {
+				return &cliError{
+					Code:     "INVALID_USAGE",
+					ExitCode: exitUsage,
+					Message:  "--attendee is required",
+					Run:      "gws-guard calendar times suggest --attendee alice@example.com --from <RFC3339> --to <RFC3339> --duration 30",
+				}
+			}
+			fromTrimmed := strings.TrimSpace(from)
+			toTrimmed := strings.TrimSpace(to)
+			if fromTrimmed == "" || toTrimmed == "" {
+				return &cliError{
+					Code:     "INVALID_USAGE",
+					ExitCode: exitUsage,
+					Message:  "--from and --to (RFC3339) are required",
+					Run:      "gws-guard calendar times suggest --attendee alice@example.com --from <RFC3339> --to <RFC3339> --duration 30",
+				}
+			}
+			fromTime, err := time.Parse(time.RFC3339, fromTrimmed)
+			if err != nil {
+				return &cliError{
+					Code:     "INVALID_USAGE",
+					ExitCode: exitUsage,
+					Message:  fmt.Sprintf("invalid --from timestamp (expected RFC3339): %v", err),
+				}
+			}
+			toTime, err := time.Parse(time.RFC3339, toTrimmed)
+			if err != nil {
+				return &cliError{
+					Code:     "INVALID_USAGE",
+					ExitCode: exitUsage,
+					Message:  fmt.Sprintf("invalid --to timestamp (expected RFC3339): %v", err),
+				}
+			}
+			if !toTime.After(fromTime) {
+				return &cliError{
+					Code:     "INVALID_USAGE",
+					ExitCode: exitUsage,
+					Message:  "--to must be after --from",
+				}
+			}
+			if duration <= 0 {
+				return &cliError{
+					Code:     "INVALID_USAGE",
+					ExitCode: exitUsage,
+					Message:  "--duration must be positive",
+				}
+			}
+			sock, err := resolveSocket(opts.socketPath, opts.configPath)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := withTimeout(cmd.Context(), opts)
+			defer cancel()
+			acc, err := resolveAccount(ctx, opts, sock, "calendar_list_accounts")
+			if err != nil {
+				return err
+			}
+			toolArgs := map[string]any{
+				"account":          acc,
+				"attendee_emails":  cleaned,
+				"time_min":         fromTrimmed,
+				"time_max":         toTrimmed,
+				"duration_minutes": duration,
+			}
+			raw, err := callDaemonTool(ctx, sock, "calendar_suggest_time", toolArgs)
+			if err != nil {
+				return err
+			}
+			if opts.jsonOut {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), string(raw))
+				return err
+			}
+			var out calendar.SuggestTimeOut
+			if err := json.Unmarshal(raw, &out); err != nil {
+				return err
+			}
+			if len(out.TimeSlots) == 0 {
+				emitEmpty(cmd.OutOrStdout(), "No free time slots found.")
+			} else {
+				st := newStyler(cmd.OutOrStdout())
+				rows := make([][]string, 0, len(out.TimeSlots))
+				styled := make([][]string, 0, len(out.TimeSlots))
+				for _, slot := range out.TimeSlots {
+					start := slotTimeValue(slot, "start", "startTime")
+					end := slotTimeValue(slot, "end", "endTime")
+					if start != "" || end != "" {
+						rows = append(rows, []string{start, end})
+						styled = append(styled, []string{st.cyan(start), st.dim(end)})
+					} else if b, merr := json.Marshal(slot); merr == nil {
+						s := string(b)
+						rows = append(rows, []string{s})
+						styled = append(styled, []string{s})
+					}
+				}
+				writeTable(cmd.OutOrStdout(), rows, styled)
+			}
+			if len(out.OmittedAttendees) > 0 {
+				stErr := newStyler(cmd.ErrOrStderr())
+				fmt.Fprintf(cmd.ErrOrStderr(), "%s %s\n", stErr.yellow("Omitted attendees:"), strings.Join(out.OmittedAttendees, ", "))
+			}
+			return nil
+		},
+	}
+	suggestCmd.Flags().StringSliceVar(&attendees, "attendee", nil, "Attendee email address (repeatable or comma-separated)")
+	suggestCmd.Flags().StringVar(&from, "from", "", "RFC3339 start time")
+	suggestCmd.Flags().StringVar(&to, "to", "", "RFC3339 end time")
+	suggestCmd.Flags().IntVar(&duration, "duration", 30, "Desired meeting duration in minutes")
+
+	times.AddCommand(suggestCmd)
+	return times
+}
+
+func slotTimeValue(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		switch v := m[k].(type) {
+		case string:
+			if v != "" {
+				return v
+			}
+		case map[string]any:
+			for _, sub := range []string{"dateTime", "date"} {
+				if s, ok := v[sub].(string); ok && s != "" {
+					return s
+				}
+			}
+		}
+	}
+	return ""
 }

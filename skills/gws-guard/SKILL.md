@@ -27,6 +27,7 @@ printf 'Thanks!\n' | gws-guard gmail drafts create --account personal --subject 
 gws-guard calendar calendars list --account personal --json
 gws-guard calendar events list --account personal --from 2026-12-30T00:00:00Z --to 2027-01-06T00:00:00Z --json
 gws-guard calendar events get <event-id> --account personal --json
+gws-guard calendar times suggest --account personal --attendee alice@example.com --from 2026-12-30T09:00:00Z --to 2026-12-30T17:00:00Z --duration 30 --json
 ```
 
 ## Contract & Flags

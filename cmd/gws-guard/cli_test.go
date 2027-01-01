@@ -39,6 +39,11 @@ func (stubUpstream) CallTool(_ context.Context, _, tool string, _ map[string]any
 		return map[string]any{"events": []any{
 			map[string]any{"id": "ev1", "summary": "Standup", "start": "2026-12-31T09:00:00Z", "end": "2026-12-31T09:30:00Z"},
 		}}, nil
+	case "suggest_time":
+		return map[string]any{
+			"timeSlots":        []any{map[string]any{"start": "2026-12-31T10:00:00Z", "end": "2026-12-31T10:30:00Z"}},
+			"omittedAttendees": []any{"busy@example.com"},
+		}, nil
 	}
 	return map[string]any{}, nil
 }
@@ -133,6 +138,28 @@ func TestDaemonCLICommandsAndStyleContracts(t *testing.T) {
 	stdout, _, err = runCLI(t, "", "calendar", "events", "list", "--socket", sock)
 	if err != nil || !strings.Contains(stdout, "ev1\t") || !strings.Contains(stdout, "Standup") {
 		t.Fatalf("calendar events list failed: err=%v out=%q", err, stdout)
+	}
+
+	// 7b. calendar times suggest (plain TSV + stderr omitted attendees + --json + missing required flags exit 2).
+	stdout, stderr, err := runCLI(t, "", "calendar", "times", "suggest", "--attendee", "alice@example.com", "--from", "2026-12-31T09:00:00Z", "--to", "2026-12-31T17:00:00Z", "--duration", "30", "--socket", sock)
+	if err != nil || !strings.Contains(stdout, "2026-12-31T10:00:00Z\t2026-12-31T10:30:00Z") || !strings.Contains(stderr, "busy@example.com") {
+		t.Fatalf("calendar times suggest plain failed: err=%v out=%q stderr=%q", err, stdout, stderr)
+	}
+	stdout, _, err = runCLI(t, "", "calendar", "times", "suggest", "--attendee", "alice@example.com", "--from", "2026-12-31T09:00:00Z", "--to", "2026-12-31T17:00:00Z", "--socket", sock, "--json")
+	if err != nil || !strings.Contains(stdout, `"time_slots"`) || !strings.Contains(stdout, `"busy@example.com"`) {
+		t.Fatalf("calendar times suggest --json failed: err=%v out=%q", err, stdout)
+	}
+	if _, _, err = runCLI(t, "", "calendar", "times", "suggest", "--socket", sock); err == nil || classifyError(err).ExitCode != exitUsage {
+		t.Fatalf("expected missing --attendee to fail with exit code %d, got err=%v", exitUsage, err)
+	}
+	if _, _, err = runCLI(t, "", "calendar", "times", "suggest", "--attendee", "alice@example.com", "--socket", sock); err == nil || classifyError(err).ExitCode != exitUsage {
+		t.Fatalf("expected missing --from/--to to fail with exit code %d, got err=%v", exitUsage, err)
+	}
+	if _, _, err = runCLI(t, "", "calendar", "times", "suggest", "--attendee", "alice@example.com", "--from", "tomorrow", "--to", "yesterday", "--socket", sock); err == nil || classifyError(err).ExitCode != exitUsage {
+		t.Fatalf("expected invalid RFC3339 --from/--to to fail with exit code %d, got err=%v", exitUsage, err)
+	}
+	if _, _, err = runCLI(t, "", "calendar", "times", "suggest", "--attendee", "alice@example.com", "--from", "2026-12-31T17:00:00Z", "--to", "2026-12-31T09:00:00Z", "--socket", sock); err == nil || classifyError(err).ExitCode != exitUsage {
+		t.Fatalf("expected reversed --from/--to range to fail with exit code %d, got err=%v", exitUsage, err)
 	}
 
 	// 8. Unrepresentable flag on wrong subcommand fails with exit code 2 (#03, #44).

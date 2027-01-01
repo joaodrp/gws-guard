@@ -43,7 +43,7 @@ Each `[accounts.<name>]` block defines independent policies, OAuth clients, and 
 | `client_id` | *(required)* | OAuth 2.0 client ID |
 | `client_secret_env` | `""` | Environment variable holding the OAuth client secret (never stored in TOML) |
 | `allow_writes` | `false` | Reserved; writes stay disabled until Google offers a non-deleting Calendar scope |
-| `exclude_calendars` | `[]` | Calendar display names or IDs to hide (also disables `calendar_suggest_time`) |
+| `exclude_calendars` | `[]` | Calendar display names or IDs to hide (also disables `calendar_suggest_time` and `calendar times suggest`) |
 | `max_events` | `25` | Maximum events returned per query (1-50) |
 
 ## Environment variables
