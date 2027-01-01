@@ -139,17 +139,22 @@ func newRootCmd(opts *globalOpts) *cobra.Command {
 		return &cliError{Code: "INVALID_USAGE", ExitCode: exitUsage, Message: err.Error(), Run: "gws-guard --help"}
 	})
 
-	root.AddCommand(
-		newServeCmd(opts),
-		newDaemonCmd(opts),
-		newConnectCmd(opts),
-		newGmailCmd(opts),
-		newCalendarCmd(opts),
-		newAuthCmd(opts),
-		newApproveCmd(opts),
-		newDoctorCmd(opts),
-		newVersionCmd(opts),
+	root.AddGroup(
+		&cobra.Group{ID: "runtime", Title: "MCP & Daemon Commands:"},
+		&cobra.Group{ID: "services", Title: "Service Commands:"},
+		&cobra.Group{ID: "setup", Title: "Setup & Diagnostics:"},
 	)
+
+	addGrouped := func(groupID string, cmds ...*cobra.Command) {
+		for _, c := range cmds {
+			c.GroupID = groupID
+			root.AddCommand(c)
+		}
+	}
+	addGrouped("runtime", newServeCmd(opts), newDaemonCmd(opts), newConnectCmd(opts))
+	addGrouped("services", newGmailCmd(opts), newCalendarCmd(opts))
+	addGrouped("setup", newAuthCmd(opts), newApproveCmd(opts), newDoctorCmd(opts))
+	root.AddCommand(newVersionCmd(opts))
 	return root
 }
 
@@ -209,7 +214,7 @@ func newDaemonCmd(opts *globalOpts) *cobra.Command {
 func newConnectCmd(opts *globalOpts) *cobra.Command {
 	return &cobra.Command{
 		Use:   "connect",
-		Short: "Bridge MCP stdio to a running gws-guard UDS daemon",
+		Short: "Bridge MCP stdio to a running Unix-socket daemon",
 		Example: "  gws-guard connect\n" +
 			"  gws-guard connect --socket ~/.local/state/gws-guard/run/gws-guard.sock",
 		Args: cobra.NoArgs,
@@ -324,7 +329,7 @@ func newApproveCmd(opts *globalOpts) *cobra.Command {
 	var service string
 	cmd := &cobra.Command{
 		Use:   "approve",
-		Short: "Complete Google Workspace MCP one-time interactive tool approvals (form elicitation)",
+		Short: "Complete one-time interactive Google MCP tool approvals",
 		Example: "  gws-guard approve --account business --service gmail\n" +
 			"  gws-guard approve --account business --service calendar",
 		Args: cobra.NoArgs,
@@ -538,7 +543,7 @@ func newDoctorCmd(opts *globalOpts) *cobra.Command {
 	var offline bool
 	cmd := &cobra.Command{
 		Use:   "doctor",
-		Short: "Verify config, stored OAuth tokens, and granted scopes (live tokeninfo by default)",
+		Short: "Verify config, OAuth tokens, and exact scopes",
 		Example: "  gws-guard doctor\n" +
 			"  gws-guard doctor --offline\n" +
 			"  gws-guard doctor --json",
