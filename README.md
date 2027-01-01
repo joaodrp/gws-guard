@@ -19,8 +19,8 @@ Giving an AI agent direct access to Google Workspace exposes 2FA codes, password
 
 | Service | Allowed | Opt-in / Conditional | Blocked |
 | --- | --- | --- | --- |
-| **Gmail** | Search and read non-sensitive mail; in-memory safe attachments (PDF, TXT, CSV, JSON, MD, DOCX, XLSX); plain-text drafts | Image attachments (PNG, JPEG; off by default via `allow_image_attachments`, re-encoded to PNG, no OCR) | Send, delete, trash, or edit filters; 2FA/OTP codes, password resets, magic links, recovery codes, drafts, and excluded-label mail |
-| **Google Calendar** | List and read allowed calendars and events | `calendar_suggest_time` via MCP (auto-disabled when `exclude_calendars` is set) | Create, modify, or delete events; excluded calendars (blocked by display name and canonical ID) |
+| **Gmail** | Search and read non-sensitive mail; in-memory safe attachments (PDF, TXT, CSV, JSON, MD, DOCX, XLSX); plain-text drafts | Image attachments (PNG, JPEG; off by default, re-encoded to PNG, no OCR) | Send, delete, trash, or edit filters; 2FA/OTP codes, password resets, magic links, recovery codes, drafts, and excluded-label mail |
+| **Google Calendar** | List and read allowed calendars and events | Suggesting free meeting times via MCP (disabled when calendars are excluded) | Create, modify, or delete events; excluded calendars (blocked by display name and canonical ID) |
 
 Additional Google Workspace services can be added as service modules; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
