@@ -17,10 +17,10 @@ Giving an AI agent direct access to Google Workspace exposes 2FA codes, password
 
 ## Capabilities
 
-| Service | Allowed | Blocked |
-| --- | --- | --- |
-| **Gmail** | Search and read non-sensitive mail; in-memory safe attachments (PDF, TXT, CSV, JSON, MD, DOCX, XLSX; PNG/JPEG opt-in); plain-text drafts | Send, delete, trash, or edit filters; 2FA/OTP codes, password resets, magic links, recovery codes, drafts, and excluded-label mail |
-| **Google Calendar** | List and read allowed calendars and events; `calendar_suggest_time` via MCP when no calendars are excluded | Create, modify, or delete events; excluded calendars (blocked by display name and canonical ID) |
+| Service | Allowed | Opt-in / Conditional | Blocked |
+| --- | --- | --- | --- |
+| **Gmail** | Search and read non-sensitive mail; in-memory safe attachments (PDF, TXT, CSV, JSON, MD, DOCX, XLSX); plain-text drafts | Image attachments (PNG, JPEG; off by default via `allow_image_attachments`, re-encoded to PNG, no OCR) | Send, delete, trash, or edit filters; 2FA/OTP codes, password resets, magic links, recovery codes, drafts, and excluded-label mail |
+| **Google Calendar** | List and read allowed calendars and events | `calendar_suggest_time` via MCP (auto-disabled when `exclude_calendars` is set) | Create, modify, or delete events; excluded calendars (blocked by display name and canonical ID) |
 
 Additional Google Workspace services can be added as service modules; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -69,18 +69,23 @@ gws-guard doctor
 ```
 
 <details>
-<summary><strong>Remote/SSH login &amp; Google Workspace org approvals</strong></summary>
+<summary><strong>Remote/SSH login</strong></summary>
 
-- **Remote/SSH login:** When the browser cannot reach `127.0.0.1`, paste the redirected `http://127.0.0.1:...` URL from your browser's address bar into the waiting terminal.
+When the browser cannot reach `127.0.0.1`, paste the redirected `http://127.0.0.1:...` URL from your browser's address bar into the waiting terminal.
 
-- **Workspace org accounts (`DATA_PROTECTION_POLICY` / DLP errors):** Personal `@gmail.com` accounts do not need this. On Workspace org accounts, either run one-time interactive approvals (pick **Always allow this tool**, valid 90 days; manage at [studio.workspace.google.com/settings](https://studio.workspace.google.com/settings)):
+</details>
 
-    ```sh
-    gws-guard approve --account personal --service gmail
-    gws-guard approve --account personal --service calendar
-    ```
+<details>
+<summary><strong>Google Workspace org accounts (<code>DATA_PROTECTION_POLICY</code> / DLP errors)</strong></summary>
 
-    Or ask a Workspace admin to set **AI and agents -> Agent access controls -> Settings -> User review for external agents -> External data access** to **Allow** in Google Admin Console.
+Personal `@gmail.com` accounts do not need this. On Workspace org accounts, either run one-time interactive approvals (pick **Always allow this tool**, valid 90 days; manage at [studio.workspace.google.com/settings](https://studio.workspace.google.com/settings)):
+
+```sh
+gws-guard approve --account personal --service gmail
+gws-guard approve --account personal --service calendar
+```
+
+Or ask a Workspace admin to set **AI and agents -> Agent access controls -> Settings -> User review for external agents -> External data access** to **Allow** in Google Admin Console.
 
 </details>
 
